@@ -11,6 +11,8 @@ import torch.nn.functional as F
 from transformers.activations import ACT2FN
 from transformers.models.gemma4.configuration_gemma4 import Gemma4TextConfig
 from transformers.models.gemma4.modeling_gemma4 import Gemma4TextExperts
+from transformers.models.inkling2.configuration_inkling2 import Inkling2TextConfig
+from transformers.models.inkling2.modeling_inkling2 import Inkling2SoftcappedSwiGLU
 from transformers.models.mistral4.configuration_mistral4 import Mistral4Config
 from transformers.models.mistral4.modeling_mistral4 import Mistral4Experts
 
@@ -20,7 +22,13 @@ from halo.distributed.expert_parallel.families.roster import ep_layer_classes
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPSharedExpertsMoELayerBase
 from halo.kernels import fused_glu
-from halo.kernels.fused_glu import GluCombine, is_gelu_tanh_activation, is_silu_activation, resolve_fused_glu_mul
+from halo.kernels.fused_glu import (
+    GluCombine,
+    is_gelu_tanh_activation,
+    is_silu_activation,
+    resolve_fused_glu_mul,
+    resolve_softcapped_glu_mul,
+)
 from tests.common.parallelism import single_process_ep_config
 
 E, K, H, M = 4, 2, 8, 16
@@ -182,6 +190,29 @@ def test_gptoss_glu_combine_name_follows_the_switch(monkeypatch):
     assert layer._glu_combine_name() == "gptoss"
     monkeypatch.setattr(fused_glu, "_FUSED_GLU_ENABLED", False)
     assert layer._glu_combine_name() == "eager"
+
+
+def test_inkling2_softcapped_swiglu_latches_the_fused_combine():
+    """The release's module computes the kernel's formula bit for bit, so its softcaps latch the fused combine, whose
+    eager form off CUDA returns what the module returns."""
+    config = Inkling2TextConfig(mlp_gate_softcap=0.5, mlp_up_softcap=0.3)
+    act = Inkling2SoftcappedSwiGLU(config)
+    combine = resolve_softcapped_glu_mul(act.forward, 0.5, 0.3)
+    assert combine == GluCombine.softcapped_swiglu(0.5, 0.3)
+    gate, up = torch.randn(4, 64, dtype=torch.bfloat16), torch.randn(4, 64, dtype=torch.bfloat16)
+    assert torch.equal(combine(gate, up), act(gate, up))
+    assert torch.equal(combine.packed(torch.cat([gate, up], dim=-1)), act(gate, up))
+
+
+def test_a_combine_off_the_softcapped_formula_stays_eager():
+    """Softcaps other than the module's, or another activation, fail the probe and keep the module's own forward."""
+    act = Inkling2SoftcappedSwiGLU(Inkling2TextConfig(mlp_gate_softcap=0.5, mlp_up_softcap=0.3))
+    assert resolve_softcapped_glu_mul(act.forward, 0.5, 0.4) == act.forward
+
+    def plain_swiglu(gate, up):
+        return torch.nn.functional.silu(gate) * up
+
+    assert resolve_softcapped_glu_mul(plain_swiglu, 0.5, 0.3) is plain_swiglu
 
 
 if __name__ == "__main__":
