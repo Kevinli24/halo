@@ -340,10 +340,13 @@ def test_the_glu_check_rejects_a_scaled_or_clamped_body():
 
 
 def _declared_head_attributes(spec, head_class_name: str) -> set[str]:
-    """Specs resolve by class name, so a bare class of that name stands in for the native or remote head."""
+    """Specs resolve by class name, so a bare class of that name stands in for the native or remote head. A declared
+    logit scale folds onto the hidden states and a declared softcap runs in the fused kernel, so the head's own module
+    for either may sit between lm_head and the loss."""
     head_class = type(head_class_name, (), {})
     transform = resolve_head_transform_spec(head_class).transform(CONFIG_MAPPING[spec.model_types[0]]())
-    return {"logit_scale"} if transform.logit_scale is not None else set()
+    declared = {"logit_scale"} if transform.logit_scale is not None else set()
+    return declared | ({"logit_softcap"} if transform.softcap is not None else set())
 
 
 def test_declared_heads_do_nothing_the_fused_loss_would_drop(subtests):

@@ -103,11 +103,20 @@ application that still leaves `torch.nn.LayerNorm` rebound raises. No Halo spec 
 One fused head serves the roster. Every family declaring a fused loss installs the same forward
 (`halo/model_loading/liger/cross_entropy.py`), which applies the head transform the family's `HeadTransformSpec`
 declares ([Adding a Model](../models/adding-a-model.md#declare-the-head-transform)): a logit scale (Cohere's
-`logit_scale`) folds onto the hidden states. It refuses the shapes it cannot reproduce: a softcap or a vocabulary
-cut, an `lm_head` bias, and `output_router_logits` on a family whose head adds the router aux loss *after* the
-projection the fused loss replaces (DeepSeek-V4, Laguna and Qwen3.8-Flash-Next, which declare `router_aux_loss_in_head`).
-A head that casts its logits to fp32 (Nemotron-H, declared `fp32_logits`) keeps the cast on a forward with no labels, so
-a log-softmax over them runs in the dtype it does unfused.
+`logit_scale`) folds onto the hidden states, a softcap runs in the cross-entropy kernel on fp32 logits, and a vocabulary
+cut keeps the head's first rows. It refuses the shapes it cannot reproduce: an `lm_head` bias, and
+`output_router_logits` on a family whose head adds the router aux loss *after* the projection the fused loss replaces
+(DeepSeek-V4, Laguna and Qwen3.8-Flash-Next, which declare `router_aux_loss_in_head`). A head that casts its logits to
+fp32 (Nemotron-H and Inkling 2, declared `fp32_logits`) keeps the cast on a forward with no labels, before any softcap,
+so a log-softmax over them runs in the dtype it does unfused.
+
+Inkling 2 declares both of its heads, the text tower's and the composite's (`Inkling2ForConditionalGeneration`, the
+class its releases load as), each softcapped at 30 over the 200,058 unpadded columns. Under
+`fused_linear_cross_entropy: true` the loss holds no logits plane. At Inkling-2-Small's head (4608 x 200,058), forward
+and backward on one RTX 5070 Ti Laptop GPU, the unfused head peaks 3.05, 6.10 and 12.19 GiB above its inputs at
+1,024, 2,048 and 4,096 tokens and the fused loss 1.74 to 1.80 GiB, at the same loss; the fused loss is slower at the
+small sizes there (621 against 168 ms at 1,024 tokens, 591 against 369 ms at 2,048), so the family's default stays
+cross-entropy.
 
 There the term would silently leave the objective, so use `moe_balancing: bias_update`, or
 `bias_update_transient` on Qwen3.8-Flash-Next, which has no bias slot. A head that only

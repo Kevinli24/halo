@@ -20,6 +20,7 @@ from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
 from tests.common.ep_reference import compare_grad, ep_layers
 from tests.common.harness import gpu_test_main, record_check
+from tests.common.inkling2 import TINY_INKLING2_TEXT
 from tests.common.liger_appliers import liger_applier
 from tests.common.models import (
     TINY_COHERE2_MOE_CONFIG,
@@ -64,7 +65,11 @@ FUSED_HEAD_FAMILIES = {
     "cohere2_moe": TINY_COHERE2_MOE_CONFIG,
     "glm4_moe_lite": TINY_GLM4_MOE_LITE_CONFIG,
     "nemotron_h": TINY_NEMOTRON_H_CONFIG,
+    # A softcap and an unpadded vocabulary in the head, both inside the fused loss.
+    "inkling2_text": TINY_INKLING2_TEXT,
 }
+# Inkling 2 keeps its router and short convolutions in fp32, which a whole-model bf16 cast breaks in the stock forward.
+FUSED_HEAD_DTYPES = {"inkling2_text": torch.float32}
 
 # Keyed by the text model_type: the composite config ignores flat decoder kwargs, so only the text one builds tiny.
 EP_SHARED_EXPERT_FAMILIES = {"qwen3_5_moe_text": TINY_QWEN35_MOE_CONFIG}
@@ -289,7 +294,8 @@ def _check_ep_shared_expert(model_type, tiny, stock, device) -> None:
     input_ids = torch.randint(0, config.vocab_size, (BATCH, SEQ), device=device)
 
     torch.manual_seed(SEED)
-    reference = AutoModelForCausalLM.from_config(config).to(device=device, dtype=torch.bfloat16)
+    dtype = FUSED_HEAD_DTYPES.get(model_type, torch.bfloat16)
+    reference = AutoModelForCausalLM.from_config(config).to(device=device, dtype=dtype)
     weights = {name: tensor.clone() for name, tensor in reference.state_dict().items()}
     apply_ep_layers(reference, ep_config)
     reference_loss, reference_grads = _loss_and_grads(reference, input_ids)
@@ -303,7 +309,7 @@ def _check_ep_shared_expert(model_type, tiny, stock, device) -> None:
     )
 
     torch.manual_seed(SEED)
-    fused = AutoModelForCausalLM.from_config(config).to(device=device, dtype=torch.bfloat16)
+    fused = AutoModelForCausalLM.from_config(config).to(device=device, dtype=dtype)
     fused.load_state_dict(weights)
     apply_ep_layers(fused, ep_config)
 
@@ -377,10 +383,14 @@ def _check_rope(spec, device) -> None:
 def _check_fused_head(model_type, tiny_config, device) -> None:
     config = CONFIG_MAPPING[model_type](**{**tiny_config, "attn_implementation": "eager"})
     torch.manual_seed(SEED)
-    reference = AutoModelForCausalLM.from_config(config).to(device=device, dtype=torch.bfloat16)
+    dtype = FUSED_HEAD_DTYPES.get(model_type, torch.bfloat16)
+    reference = AutoModelForCausalLM.from_config(config).to(device=device, dtype=dtype)
     reference.train()
 
-    input_ids = torch.randint(0, config.vocab_size, (BATCH, SEQ), device=device)
+    # Inkling 2's head scores only the unpadded columns.
+    input_ids = torch.randint(
+        0, getattr(config, "unpadded_vocab_size", config.vocab_size), (BATCH, SEQ), device=device
+    )
     labels = input_ids.clone()
     reference_output = reference(input_ids=input_ids, labels=labels)
     reference_output.loss.backward()
@@ -390,7 +400,7 @@ def _check_fused_head(model_type, tiny_config, device) -> None:
     applier(**_flags(applier, fused_linear_cross_entropy=True))
 
     torch.manual_seed(SEED)
-    fused = AutoModelForCausalLM.from_config(config).to(device=device, dtype=torch.bfloat16)
+    fused = AutoModelForCausalLM.from_config(config).to(device=device, dtype=dtype)
     fused.load_state_dict(reference.state_dict())
     fused.train()
     fused_output = fused(input_ids=input_ids, labels=labels)
