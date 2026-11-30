@@ -17,6 +17,7 @@ from tests.common.rank_log import log
 
 DEV = "cuda"
 HIDDEN, BLOCKS, TOKENS = 4608, 8, 8192
+MINI_HIDDEN = 2304
 
 
 def _scored(forward, module, block_states, partial, probe):
@@ -73,9 +74,10 @@ def check_matches_upstream_in_no_more_memory(num_queries: int) -> None:
 
 def _matmul_path(module, block_states, partial):
     """The toolkit forward's matmul path, which CPU runs."""
+    hidden = partial.shape[-1]
     stacked = module.norm(torch.cat([block_states, partial.unsqueeze(-2)], dim=-2).float())
-    queries = module.query.float().view(-1, HIDDEN)
-    weights = (stacked @ queries.T * HIDDEN**-0.5).softmax(dim=-2)
+    queries = module.query.float().view(-1, hidden)
+    weights = (stacked @ queries.T * hidden**-0.5).softmax(dim=-2)
     return (weights.transpose(-1, -2) @ stacked).unbind(-2)
 
 
@@ -84,17 +86,17 @@ FUSED_REL = 2e-6
 FUSED_BF16_REL = 1e-2
 
 
-def check_fused_matches_the_matmul_path(num_queries: int, blocks: int) -> None:
-    config = SimpleNamespace(hidden_size=HIDDEN, _attn_implementation="eager")
+def check_fused_matches_the_matmul_path(num_queries: int, blocks: int, hidden: int = HIDDEN) -> None:
+    config = SimpleNamespace(hidden_size=hidden, _attn_implementation="eager")
     module = Inkling2BlockAttentionResidual(config, num_queries=num_queries).to(DEV)
     generator = torch.Generator(device=DEV).manual_seed(10 * num_queries + blocks)
     torch.nn.init.normal_(module.query, std=1.0, generator=generator)
     tokens = 1024
     block_states = torch.randn(
-        1, tokens, blocks, HIDDEN, device=DEV, dtype=torch.bfloat16, generator=generator
+        1, tokens, blocks, hidden, device=DEV, dtype=torch.bfloat16, generator=generator
     ).requires_grad_()
-    partial = torch.randn(1, tokens, HIDDEN, device=DEV, generator=generator).requires_grad_()
-    probe = torch.randn(num_queries, 1, tokens, HIDDEN, device=DEV, generator=generator)
+    partial = torch.randn(1, tokens, hidden, device=DEV, generator=generator).requires_grad_()
+    probe = torch.randn(num_queries, 1, tokens, hidden, device=DEV, generator=generator)
     fused = _scored(_block_attention_residual_forward, module, block_states, partial, probe)
     matmul = _scored(_matmul_path, module, block_states, partial, probe)
 
@@ -124,6 +126,16 @@ def run(ctx) -> dict:
                 f"fused_matches_the_matmul_path[{num_queries}q-{blocks}b]",
                 lambda: check_fused_matches_the_matmul_path(num_queries, blocks),
             )
+    # 128 columns, the tiny models' width: every kernel steps by a width that divides it.
+    record_check(
+        checks, "fused_matches_the_matmul_path[128-3q-5b]", lambda: check_fused_matches_the_matmul_path(3, 5, 128)
+    )
+    # Inkling-2-Mini's width loads 256 columns at a time.
+    record_check(
+        checks,
+        "fused_matches_the_matmul_path[mini-1q-8b]",
+        lambda: check_fused_matches_the_matmul_path(1, 8, MINI_HIDDEN),
+    )
     return {"checks": checks}
 
 

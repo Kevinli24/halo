@@ -10,9 +10,16 @@ import torch
 import triton
 import triton.language as tl
 
-# Columns per load: divides Inkling 2's 4608 and 1024. A width off it runs the matmul path.
-BLOCK_RESIDUAL_WIDTH = 512
-_BLOCK_H = BLOCK_RESIDUAL_WIDTH
+# Columns per load: the widest of these that divides the hidden size (512 for Inkling-2-Small's 4608, 256 for
+# Inkling-2-Mini's 2304). A hidden size off a multiple of the narrowest runs the matmul path.
+_LOAD_WIDTHS = (512, 256, 128)
+BLOCK_RESIDUAL_WIDTH = _LOAD_WIDTHS[-1]
+
+
+def _load_width(hidden: int) -> int:
+    return next(width for width in _LOAD_WIDTHS if hidden % width == 0)
+
+
 # Positions per program of the queries' gradient, and the columns it spans.
 _DQ_ROWS = 64
 _DQ_COLS = 256
@@ -239,7 +246,7 @@ class _BlockAttentionResidual(torch.autograd.Function):
                 Q=queries,
                 QP=qp,
                 NBP=nbp,
-                BLOCK_H=_BLOCK_H,
+                BLOCK_H=_load_width(hidden),
                 num_warps=4,
             )
         ctx.save_for_backward(blocks, part, q, rstd, weights)
@@ -300,7 +307,7 @@ class _BlockAttentionResidual(torch.autograd.Function):
                 Q=queries,
                 QP=qp,
                 NBP=nbp,
-                BLOCK_H=_BLOCK_H,
+                BLOCK_H=_load_width(hidden),
                 num_warps=4,
             )
         dquery = None
@@ -309,9 +316,11 @@ class _BlockAttentionResidual(torch.autograd.Function):
             dquery = torch.zeros(query_shape, device=part.device, dtype=query_dtype)
         elif ctx.needs_input_grad[2]:
             splits = max(triton.cdiv(rows, _DQ_ROWS), 1)
+            # Columns per program: a width that divides the hidden size, as the kernel stores unmasked.
+            dq_cols = min(_DQ_COLS, _load_width(hidden))
             parts = torch.zeros((splits, qp, hidden), device=part.device, dtype=torch.float32)
             if rows:
-                _dquery_kernel[(splits, triton.cdiv(hidden, _DQ_COLS))](
+                _dquery_kernel[(splits, hidden // dq_cols)](
                     blocks,
                     part,
                     coef,
@@ -325,7 +334,7 @@ class _BlockAttentionResidual(torch.autograd.Function):
                     QP=qp,
                     NBP=nbp,
                     ROWS=_DQ_ROWS,
-                    COLS=_DQ_COLS,
+                    COLS=dq_cols,
                     num_warps=4,
                 )
             dquery = parts.sum(0)[:queries].reshape(query_shape).to(query_dtype)
@@ -337,5 +346,5 @@ def block_attention_residual(
 ) -> torch.Tensor:
     """``[..., queries, hidden]`` fp32: each position's queries over its ``[..., blocks, hidden]`` finished states and
     its ``[..., hidden]`` partial one, every state RMS-normalized (no weight), scores scaled by ``hidden ** -0.5`` and
-    softmaxed over the states. CUDA only, at ``hidden`` a multiple of 512."""
+    softmaxed over the states. CUDA only, at ``hidden`` a multiple of 128."""
     return _BlockAttentionResidual.apply(block_states, partial, query, eps)
