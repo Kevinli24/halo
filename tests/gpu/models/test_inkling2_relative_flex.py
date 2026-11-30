@@ -3,14 +3,18 @@
 batch whose rows outrun the sliding window and the relative extent and one of which is left-padded, at 48 and at 300
 tokens; a packed row of three documents scores each document as that document alone, in its logits and its gradients;
 the tiny Inkling-2-Mini, whose looped layers run three times, does both at 48 tokens;
-one Inkling-2-Small attention call at 8,192 tokens runs forward and backward faster and in less memory than eager; and
-at 2,048 tokens its bf16 gradients are no further from the fp64 eager attention's than the bf16 eager attention's."""
+one Inkling-2-Small attention call at 8,192 tokens runs forward and backward faster and in less memory than eager, and
+on the fused kernels faster than on FlexAttention; at 2,048 tokens its bf16 gradients (fused and flex) are no further
+from the fp64 eager attention's than the bf16 eager attention's; and on a batch of packed documents, a left-padded row
+and a sliding window the fused kernels' output and gradients sit as close to fp64 as FlexAttention's."""
 
 import time
+from unittest import mock
 
 import torch
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 
+from halo.models.attention import inkling2_relative_flex as kernel
 from halo.models.attention.inkling2_relative_flex import (
     INKLING2_RELATIVE_FLEX,
     inkling2_relative_flex_attention,
@@ -29,6 +33,8 @@ LENGTH = 48
 SEVERAL_TILES = 300
 DOCUMENTS = (20, 33, 11)
 TOLERANCE = 2e-4
+# Both bf16 kernels round alike, so their errors against fp64 tie to about three digits.
+FUSED_OVER_FLEX = 1.05
 
 
 def _model(family: str = "inkling2_text"):
@@ -122,10 +128,21 @@ def _eager_attention(query, key, value, relative, sinks) -> torch.Tensor:
 
 
 def _flex_attention(query, key, value, relative, sinks) -> torch.Tensor:
+    """The toolkit attention as dispatched: the fused kernels at bf16."""
     out, _ = inkling2_relative_flex_attention(
         _Layer(), query, key, value, None, scaling=query.shape[-1] ** -0.5, position_bias=relative, sinks=sinks
     )
     return out
+
+
+def _on_flex(attention):
+    """``attention`` with the fused kernels off, so a bf16 call runs FlexAttention."""
+
+    def run(*args, **kwargs):
+        with mock.patch.object(kernel, "_runs_fused", return_value=False):
+            return attention(*args, **kwargs)
+
+    return run
 
 
 def _time_and_peak(fn) -> tuple[float, float]:
@@ -169,22 +186,24 @@ def check_speed_and_memory() -> None:
         )
         out.float().square().mean().backward()
 
-    def flex():
+    def fused():
         out, _ = inkling2_relative_flex_attention(
             layer, q, k, v, None, scaling=head_dim**-0.5, position_bias=rel, sinks=sinks
         )
         out.float().square().mean().backward()
 
     times = {}
-    for name, fn in (("eager", eager), ("flex", flex)):
+    for name, fn in (("eager", eager), ("flex", _on_flex(fused)), ("fused", fused)):
         times[name] = _time_and_peak(fn)
         q.grad = k.grad = v.grad = rel.grad = sinks.grad = None
     log(
-        f"  8,192 tokens fwd+bwd: eager {times['eager'][0]:.1f} ms / {times['eager'][1]:.1f} GiB peak, "
-        f"flex {times['flex'][0]:.1f} ms / {times['flex'][1]:.1f} GiB peak"
+        "  8,192 tokens fwd+bwd: "
+        + ", ".join(f"{name} {ms:.1f} ms / {peak:.1f} GiB peak" for name, (ms, peak) in times.items())
     )
-    assert times["flex"][0] < times["eager"][0], "flex is slower than eager"
-    assert times["flex"][1] < times["eager"][1], "flex peaks above eager"
+    for name in ("flex", "fused"):
+        assert times[name][0] < times["eager"][0], f"{name} is slower than eager"
+        assert times[name][1] < times["eager"][1], f"{name} peaks above eager"
+    assert times["fused"][0] < times["flex"][0], "the fused kernels are slower than FlexAttention"
 
 
 def check_bf16_against_fp64() -> None:
@@ -212,20 +231,104 @@ def check_bf16_against_fp64() -> None:
 
     reference = output_and_gradients(_eager_attention, torch.float64)
     errors = {}
-    for label, attention in (("eager", _eager_attention), ("flex", _flex_attention)):
+    attentions = (("eager", _eager_attention), ("flex", _on_flex(_flex_attention)), ("fused", _flex_attention))
+    for label, attention in attentions:
         got = output_and_gradients(attention, torch.bfloat16)
         errors[label] = {
             name: ((got[name] - reference[name]).norm() / reference[name].norm()).item() for name in reference
         }
         del got
     for name in reference:
-        log(f"  bf16 vs fp64, {name}: eager {errors['eager'][name]:.2e}, flex {errors['flex'][name]:.2e}")
+        log(f"  bf16 vs fp64, {name}: " + ", ".join(f"{label} {errors[label][name]:.2e}" for label, _ in attentions))
     assert all(torch.isfinite(tensor).all() for tensor in reference.values()), "premise: a finite reference"
     gradients = [name for name in reference if name != "output"]
-    flex_error, eager_error = (sum(errors[label][name] for name in gradients) for label in ("flex", "eager"))
-    assert flex_error <= eager_error, (
-        f"flex gradients are further from fp64 than eager's: summed relative error {flex_error:.2e} against "
-        f"{eager_error:.2e}"
+    eager_error = sum(errors["eager"][name] for name in gradients)
+    for label in ("flex", "fused"):
+        error = sum(errors[label][name] for name in gradients)
+        assert error <= eager_error, (
+            f"{label} gradients are further from fp64 than eager's: summed relative error {error:.2e} against "
+            f"{eager_error:.2e}"
+        )
+
+
+def _masked_reference(query, key, value, relative, sinks, position_ids, padding_mask, window) -> torch.Tensor:
+    """The attention under documents, padding and a window, dense: ``[B, Q, H, D]``."""
+    batch, heads, length, _ = query.shape
+    extent = relative.shape[-1]
+    key, value = (t.repeat_interleave(heads // t.shape[1], dim=1) for t in (key, value))
+    positions = torch.arange(length, device=query.device)
+    distance = positions[:, None] - positions[None, :]
+    index = distance.clamp(0, extent - 1)[None, None].expand(batch, heads, -1, -1)
+    bias = relative.gather(-1, index).masked_fill((distance < 0) | (distance >= extent), 0.0)
+    first = kernel._first_keys(position_ids, window, batch, length)
+    reach = (distance >= 0) & (positions[None, None, :] >= first[:, :, None]) & padding_mask.bool()[:, None, :]
+    scores = (query @ key.transpose(-1, -2)) * query.shape[-1] ** -0.5 + bias
+    scores = torch.cat([scores.masked_fill(~reach[:, None], float("-inf")), sinks], dim=-1)
+    weights = torch.softmax(scores, dim=-1)[..., :-1]
+    return (weights @ value).transpose(1, 2)
+
+
+def check_fused_masks_against_fp64() -> None:
+    """Two rows of 700 tokens (6 query and 2 KV heads of 128, extent 200, window 256): three packed documents in one,
+    seven left-padding tokens in the other."""
+    heads, kv_heads, head_dim, extent, length, window = 6, 2, 128, 200, 700, 256
+    generator = torch.Generator(device=DEV).manual_seed(5)
+    shapes = {
+        "query": (2, heads, length, head_dim),
+        "key": (2, kv_heads, length, head_dim),
+        "value": (2, kv_heads, length, head_dim),
+        "relative": (2, heads, length, extent),
+        "sinks": (2, heads, length, 1),
+    }
+    reference_inputs = {
+        name: torch.randn(*shape, device=DEV, dtype=torch.float64, generator=generator)
+        for name, shape in shapes.items()
+    }
+    position_ids = torch.stack(
+        [
+            torch.cat([torch.arange(n, device=DEV) for n in (300, 212, 188)]),
+            torch.arange(length, device=DEV),
+        ]
+    )
+    padding_mask = torch.ones(2, length, dtype=torch.int64, device=DEV)
+    padding_mask[1, :7] = 0
+    probe = torch.randn(2, length, heads, head_dim, device=DEV, dtype=torch.float64, generator=generator)
+
+    def toolkit(query, key, value, relative, sinks):
+        out, _ = inkling2_relative_flex_attention(
+            _Layer(),
+            query,
+            key,
+            value,
+            padding_mask,
+            scaling=head_dim**-0.5,
+            sliding_window=window,
+            position_bias=relative,
+            sinks=sinks,
+            position_ids=position_ids,
+        )
+        return out
+
+    def reference(query, key, value, relative, sinks):
+        return _masked_reference(query, key, value, relative, sinks, position_ids, padding_mask, window)
+
+    def output_and_gradients(attention, dtype):
+        inputs = {name: tensor.to(dtype).detach().requires_grad_() for name, tensor in reference_inputs.items()}
+        out = attention(**inputs)
+        (out.double() * probe).sum().backward()
+        return {"output": out.detach().double(), **{name: tensor.grad.double() for name, tensor in inputs.items()}}
+
+    truth = output_and_gradients(reference, torch.float64)
+    errors = {}
+    for label, attention in (("flex", _on_flex(toolkit)), ("fused", toolkit)):
+        got = output_and_gradients(attention, torch.bfloat16)
+        errors[label] = {name: ((got[name] - truth[name]).norm() / truth[name].norm()).item() for name in truth}
+    for name in truth:
+        log(f"  bf16 vs fp64, {name}: flex {errors['flex'][name]:.2e}, fused {errors['fused'][name]:.2e}")
+    flex_error, fused_error = (sum(errors[label].values()) for label in ("flex", "fused"))
+    assert fused_error <= FUSED_OVER_FLEX * flex_error, (
+        f"the fused kernels are further from fp64 than FlexAttention: summed relative error {fused_error:.3e} "
+        f"against {flex_error:.3e}"
     )
 
 
@@ -243,6 +346,7 @@ def run(ctx) -> dict:
     )
     record_check(checks, "speed_and_memory", check_speed_and_memory)
     record_check(checks, "bf16_against_fp64", check_bf16_against_fp64)
+    record_check(checks, "fused_masks_against_fp64", check_fused_masks_against_fp64)
     return {"checks": checks}
 
 
