@@ -14,6 +14,7 @@ import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 
 from halo.kernels.block_residual import BLOCK_RESIDUAL_WIDTH, block_attention_residual
+from halo.kernels.message_gate import gate_combine, norm_pair
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
@@ -72,7 +73,14 @@ def _gate_projection(linear: nn.Module, inputs: torch.Tensor) -> torch.Tensor:
 
 def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tensor) -> torch.Tensor:
     """Inkling-2-Mini's ``(1 - forget) * hidden + gain * message``. Upstream runs the two gate projections on fp32
-    inputs against the weights it pins to fp32, which the run dtype casts."""
+    inputs against the weights it pins to fp32, which the run dtype casts. On CUDA the norms and the combine around the
+    three projections run fused (``halo/kernels/message_gate.py``)."""
+    if hidden_states.is_cuda:
+        gate_input = norm_pair(hidden_states, message, self.norm.eps, self.down_proj.weight.dtype)
+        gate_hidden_states = self.down_proj(gate_input).float()
+        forget_logits = _gate_projection(self.forget_gate_proj, gate_hidden_states)
+        message_logits = _gate_projection(self.message_gate_proj, gate_hidden_states)
+        return gate_combine(forget_logits, message_logits, hidden_states, message)
     hidden_states, message = hidden_states.float(), message.float()
     gate_hidden_states = torch.cat([self.norm(hidden_states), self.norm(message)], dim=-1)
     gate_hidden_states = self.down_proj(gate_hidden_states.to(self.down_proj.weight.dtype)).float()
