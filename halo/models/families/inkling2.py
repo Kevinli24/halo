@@ -84,7 +84,10 @@ def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tens
 def _message_attention_residual_forward(self, block_states, partial_block_states, loop_layer_idx):
     """Inkling-2-Mini's messages: a looped layer's four queries (query, key, value, MLP) attend over the previous
     pass's block states, as :func:`_block_attention_residual_forward`. Upstream hands them to the attention interface,
-    which under ``inkling2_relative_flex`` would run the toolkit kernel on a call that has no heads."""
+    which under ``inkling2_relative_flex`` would run the toolkit kernel on a call that has no heads. On CUDA it runs
+    the fused ``block_attention_residual`` with this layer's four queries."""
+    if partial_block_states.is_cuda and partial_block_states.shape[-1] % BLOCK_RESIDUAL_WIDTH == 0:
+        return block_attention_residual(block_states, partial_block_states, self.query[loop_layer_idx], self.norm.eps)
     stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2).float()
     stacked_states = self.norm(stacked_states)
     hidden_size = stacked_states.shape[-1]
