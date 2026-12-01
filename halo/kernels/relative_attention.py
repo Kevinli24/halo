@@ -1,12 +1,7 @@
 """Inkling 2's attention as fused Triton kernels: causal attention with a learned bias over the last ``extent``
-distances (none at or past it), grouped key/value heads, and per-query key bounds (``first[q] <= k <= q``, the
-document start or the sliding window's edge) under a key padding mask. The forward returns the output and the
-natural-log ``logsumexp``, so the caller applies the sinks. The backward runs two kernels: one per key block for the
-key and value gradients, looping over its group's query heads, and one per query block for the query gradient, which
-also stores the compact ``[.., q_len, extent]`` bias gradient, each (query, distance) entry once, with no atomics.
-
-Nothing ``[q_len, kv_len]`` is built: the bias is read per score at its compact size, and a block loop stops at the
-query block's first reachable key, so a sliding-window layer reads its window alone."""
+distances, grouped key/value heads, and per-query key bounds (``first[q] <= k <= q``: the document start or the
+sliding window's edge) under a key padding mask. Nothing ``[q_len, kv_len]`` is built. The forward returns the output
+and the natural-log ``logsumexp``, so the caller applies the sinks."""
 
 from __future__ import annotations
 
@@ -240,6 +235,10 @@ class _RelativeAttention(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, do, dlse):
+        """Two kernels: one per key block for the key and value gradients, looping over its group's query heads, and
+        one per query block for the query gradient, which also stores the compact ``[.., q_len, extent]`` bias
+        gradient, each (query, distance) entry once, with no atomics. A block loop stops at the query block's first
+        reachable key, so a sliding-window layer reads its window alone."""
         q, k, v, rel, first, valid, o, lse = ctx.saved_tensors
         B, H, L, D = q.shape
         KVH, E = k.shape[1], rel.shape[-1]

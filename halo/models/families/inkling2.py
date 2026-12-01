@@ -1,6 +1,7 @@
 """Inkling 2's patched forwards, on its classes and on Inkling-2-Mini's copies of them: the router and Mini's message
 gates at the run dtype, the compact relative logits ``inkling2_relative_flex`` reads, short convolutions whose taps
-stop at the start of each packed document, and the block and message attention residuals as plain matmuls."""
+stop at the start of each packed document, and the block and message attention residuals as plain matmuls. On CUDA
+the short convolutions, with the key and value norms, the L2 clips and the output gate run on fused kernels."""
 
 from __future__ import annotations
 
@@ -14,7 +15,16 @@ import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 
 from halo.kernels.block_residual import BLOCK_RESIDUAL_WIDTH, block_attention_residual
+from halo.kernels.l2_clip import l2_clip, supports_l2_clip
 from halo.kernels.message_gate import gate_combine, norm_pair
+from halo.kernels.short_convolution import (
+    NORM_L2_CLIP,
+    NORM_NONE,
+    NORM_RMS,
+    short_convolution,
+    supports_short_convolution,
+)
+from halo.kernels.sigmoid_gate import sigmoid_gate
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
@@ -218,12 +228,41 @@ def _layer_crossing_taps(convolution, hidden_states: torch.Tensor) -> tuple[tupl
     return taps
 
 
+def _fused_convolution(
+    convolution, hidden_states, conv_mask, kwargs, norm=NORM_NONE, param=0.0, head_width=None, dynamic_input=None
+):
+    """``short_convolution`` on an uncached forward, with the document positions on a packed row and, for a dynamic
+    convolution, its per-token taps from ``dynamic_input``; None where it does not apply (a bias, a mask that is not
+    ``[batch, tokens]``, ``seq_idx`` without restarting positions, heads off the tile)."""
+    dynamic = dynamic_input is not None
+    if (not dynamic and convolution.conv1d.bias is not None) or (conv_mask is not None and conv_mask.dim() != 2):
+        return None
+    if not supports_short_convolution(hidden_states, norm, head_width, dynamic):
+        return None
+    if dynamic and hidden_states.shape[-1] != convolution.num_heads * head_width:
+        return None
+    taps = _layer_crossing_taps(convolution, hidden_states)
+    if not taps and kwargs.get("seq_idx") is not None:
+        return None
+    positions = convolution.document_positions if taps else None
+    if not dynamic:
+        weight = convolution.conv1d.weight[:, 0]
+        return short_convolution(hidden_states, weight, positions, conv_mask, norm, param, head_width)
+    # static_weight[lag] weights the token lag back; the kernel takes conv1d's order, the token itself last.
+    weight = convolution.static_weight.T.flip(-1)
+    per_token = convolution.weight_proj(dynamic_input)
+    per_token = per_token.view(*hidden_states.shape[:2], convolution.num_heads, convolution.conv_kernel_size)
+    return short_convolution(hidden_states, weight, positions, conv_mask, norm, param, head_width, per_token)
+
+
 def _short_convolution_forward(upstream):
     """On a packed row, the upstream convolution less the taps that reach into the previous document; a row holding
-    one document runs the upstream forward."""
+    one document runs the upstream forward. On CUDA without a cache it runs fused (``short_convolution``)."""
 
     @takes_legacy_cache_names
     def forward(self, hidden_states, dynamic_input=None, cache=None, conv_mask=None, cache_offset=0, **kwargs):
+        if cache is None and (out := _fused_convolution(self, hidden_states, conv_mask, kwargs)) is not None:
+            return out
         taps = () if cache is not None else _layer_crossing_taps(self, hidden_states)
         if not taps:
             return upstream(
@@ -289,6 +328,88 @@ def _dynamic_short_convolution_forward(upstream):
     return forward
 
 
+def _key_value_projection_forward(upstream, static_convolution: type, dynamic_convolution: type, key_norm: type):
+    """The projection, then its short convolution and the key's L2 clip or the value's RMS norm as one
+    ``short_convolution`` on an uncached CUDA forward. The projections stay module calls, for FSDP2 and adapters."""
+
+    def forward(self, hidden_states, cache=None, conv_mask=None, cache_offset=0, **kwargs):
+        head_width = self.head_dim
+        kind = type(self.sconv)
+        if cache is None and kind in (static_convolution, dynamic_convolution) and hidden_states.is_cuda:
+            norm = NORM_L2_CLIP if isinstance(self.norm, key_norm) else NORM_RMS
+            param = self.norm.threshold if norm == NORM_L2_CLIP else self.norm.eps
+            states = self.linear(hidden_states)
+            dynamic_input = hidden_states if kind is dynamic_convolution else None
+            out = _fused_convolution(self.sconv, states, conv_mask, kwargs, norm, param, head_width, dynamic_input)
+            if out is not None:
+                return out.view(*out.shape[:-1], -1, head_width).transpose(1, 2)
+            out = self.sconv(states, hidden_states, conv_mask=conv_mask, cache_offset=cache_offset, **kwargs)
+            return self.norm(out.view(*out.shape[:-1], -1, head_width)).transpose(1, 2)
+        return upstream(self, hidden_states, cache=cache, conv_mask=conv_mask, cache_offset=cache_offset, **kwargs)
+
+    return forward
+
+
+def _gated_output_projection_forward(upstream):
+    """The attention output gated by ``sigmoid(gate_proj(hidden_states))`` on the fused ``sigmoid_gate`` on CUDA,
+    which saves the bf16 gate logits for the backward in place of upstream's fp32 sigmoid."""
+
+    def forward(self, attn_output, hidden_states):
+        if not attn_output.is_cuda:
+            return upstream(self, attn_output, hidden_states)
+        return self.linear(sigmoid_gate(attn_output, self.gate_proj(hidden_states)))
+
+    return forward
+
+
+def _l2_clip_forward(upstream):
+    """The fused ``l2_clip`` on CUDA."""
+
+    def forward(self, hidden_states):
+        if not supports_l2_clip(hidden_states):
+            return upstream(self, hidden_states)
+        return l2_clip(hidden_states, self.threshold)
+
+    return forward
+
+
+def _scaled_l2_clip_forward(upstream):
+    """The fused ``l2_clip`` with the learned scale on CUDA."""
+
+    def forward(self, hidden_states, position_ids=None):
+        if not supports_l2_clip(hidden_states):
+            return upstream(self, hidden_states, position_ids)
+        return l2_clip(hidden_states, self.threshold, self.scale)
+
+    return forward
+
+
+def _log_scaled_l2_clip_forward(upstream):
+    """The fused ``l2_clip`` with the learned scale and the log-position scale on CUDA, where ``position_ids`` is the
+    ``[batch or 1, tokens]`` of the states."""
+
+    def forward(self, hidden_states, position_ids):
+        if (
+            not supports_l2_clip(hidden_states)
+            or position_ids is None
+            or position_ids.dim() != 2
+            or position_ids.shape[-1] != hidden_states.shape[-3]
+            or position_ids.shape[0] not in (1, hidden_states.shape[0])
+        ):
+            return upstream(self, hidden_states, position_ids)
+        log_scale = self.log_scale
+        return l2_clip(
+            hidden_states,
+            self.l2_clip.threshold,
+            self.scale,
+            position_ids,
+            log_scale.log_scaling_alpha,
+            log_scale.log_scaling_n_floor,
+        )
+
+    return forward
+
+
 _CONVOLUTION_PARAMETERS = ("self", "hidden_states", "dynamic_input", "cache", "conv_mask", "cache_offset", "kwargs")
 
 
@@ -306,6 +427,11 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
         "relative_position_bias": cls("RelativePositionBias").forward,
         "short_convolution": cls("ShortConvolution").forward,
         "dynamic_short_convolution": cls("DynamicShortConvolution").forward,
+        "key_value_projection": cls("KeyValueProjection").forward,
+        "gated_output_projection": cls("GatedOutputProjection").forward,
+        "l2_clip": cls("L2Clip").forward,
+        "scaled_l2_clip": cls("ScaledL2Clip").forward,
+        "log_scaled_l2_clip": cls("LogScaledL2Clip").forward,
     }
     verify_upstream_parameters(router.forward, ("self", "hidden_states"), "_router_forward")
     verify_upstream_parameters(
@@ -319,6 +445,23 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
     verify_upstream_parameters(upstream["short_convolution"], _CONVOLUTION_PARAMETERS, "_short_convolution_forward")
     verify_upstream_parameters(
         upstream["dynamic_short_convolution"], _CONVOLUTION_PARAMETERS, "_dynamic_short_convolution_forward"
+    )
+    verify_upstream_parameters(
+        upstream["key_value_projection"],
+        ("self", "hidden_states", "cache", "conv_mask", "cache_offset", "kwargs"),
+        "_key_value_projection_forward",
+    )
+    verify_upstream_parameters(
+        upstream["gated_output_projection"],
+        ("self", "attn_output", "hidden_states"),
+        "_gated_output_projection_forward",
+    )
+    verify_upstream_parameters(upstream["l2_clip"], ("self", "hidden_states"), "_l2_clip_forward")
+    verify_upstream_parameters(
+        upstream["scaled_l2_clip"], ("self", "hidden_states", "position_ids"), "_scaled_l2_clip_forward"
+    )
+    verify_upstream_parameters(
+        upstream["log_scaled_l2_clip"], ("self", "hidden_states", "position_ids"), "_log_scaled_l2_clip_forward"
     )
     verify_upstream_parameters(
         cls("BlockAttentionResidual").forward,
@@ -335,6 +478,21 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
     patch_layer_forward(
         cls("DynamicShortConvolution"), _dynamic_short_convolution_forward(upstream["dynamic_short_convolution"])
     )
+    patch_layer_forward(
+        cls("KeyValueProjection"),
+        _key_value_projection_forward(
+            upstream["key_value_projection"],
+            cls("ShortConvolution"),
+            cls("DynamicShortConvolution"),
+            cls("L2Clip"),
+        ),
+    )
+    patch_layer_forward(
+        cls("GatedOutputProjection"), _gated_output_projection_forward(upstream["gated_output_projection"])
+    )
+    patch_layer_forward(cls("L2Clip"), _l2_clip_forward(upstream["l2_clip"]))
+    patch_layer_forward(cls("ScaledL2Clip"), _scaled_l2_clip_forward(upstream["scaled_l2_clip"]))
+    patch_layer_forward(cls("LogScaledL2Clip"), _log_scaled_l2_clip_forward(upstream["log_scaled_l2_clip"]))
     for name in decoder_layers:
         layer = cls(name)
         patch_layer_forward(layer, _decoder_layer_forward(layer.forward))

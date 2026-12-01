@@ -1,9 +1,7 @@
 """The ``inkling2_relative_flex`` attention: Inkling 2's attention layers with the relative logits read per score at
 their compact ``[batch, heads, q_len, rel_extent]`` size and the sinks applied from the softmax normalizer. A bf16 CUDA
-call at head width 64 or 128 runs the fused Triton kernels (``halo/kernels/relative_attention.py``), the whole batch at
-once, under each query's first reachable key and the padding mask. Any other runs compiled FlexAttention, with
-causality, the sliding window, padding and packed documents in one block mask per row and forward. A KV-cache decode
-step runs the eager attention."""
+call at head width 64 or 128 runs the fused Triton kernels (``halo/kernels/relative_attention.py``), any other compiled
+FlexAttention with one block mask per row, and a KV-cache decode step the eager attention."""
 
 from __future__ import annotations
 
