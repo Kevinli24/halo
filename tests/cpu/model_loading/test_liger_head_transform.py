@@ -11,6 +11,7 @@ from transformers.loss.loss_utils import ForCausalLMLoss
 from transformers.models.cohere2_moe import Cohere2MoeConfig, Cohere2MoeForCausalLM
 from transformers.models.glm4_moe_lite import Glm4MoeLiteConfig, Glm4MoeLiteForCausalLM
 
+from halo.kernels.logprobs import LOGIT_CHUNK_ELEMENTS
 from halo.model_loading.liger import cross_entropy
 from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
 from halo.model_loading.liger.fused_modules import apply_fused_modules_to_model
@@ -121,10 +122,14 @@ def test_fused_loss_trains_a_vocabulary_cut(monkeypatch):
     torch.testing.assert_close(unfused.loss, expected_loss)
 
 
-@pytest.mark.parametrize("family", ["inkling2_text", "inkling2"], ids=["text_tower", "composite"])
+@pytest.mark.parametrize(
+    "family",
+    ["inkling2_text", "inkling2", "inkling2_loop_text", "inkling2_loop"],
+    ids=["text_tower", "composite", "mini_text_tower", "mini_composite"],
+)
 def test_inkling2s_fused_loss_is_its_heads_loss(monkeypatch, family):
-    """Both heads: fp32 logits under the softcap, over the unpadded vocabulary; the composite's backbone names its cache
-    ``cache``, which the fused forward hands it under that name."""
+    """Both heads, Inkling 2's and Inkling-2-Mini's: fp32 logits under the softcap, over the unpadded vocabulary; the
+    composite's backbone names its cache ``cache``, which the fused forward hands it under that name."""
     torch.manual_seed(0)
     model = tiny_family_model({**TINY_MOE_FAMILIES, **TINY_MOE_VLM_FAMILIES}[family]).train()
     spec = next(spec for spec in LIGER_FAMILY_SPECS if family in spec.model_types)
@@ -146,6 +151,27 @@ def test_inkling2s_fused_loss_is_its_heads_loss(monkeypatch, family):
     torch.testing.assert_close(unfused.logits, native.logits)
     torch.testing.assert_close(fused.loss, native.loss)
     torch.testing.assert_close(unfused.loss, native.loss)
+
+
+def test_the_fused_loss_sizes_its_chunks_by_the_logits_budget(monkeypatch):
+    """Liger's default chunk holds as many logits as there are hidden-state elements, so a narrow hidden size over a
+    large vocabulary runs many chunks, each reading the whole head weight. The fused forward asks for chunks of about
+    ``LOGIT_CHUNK_ELEMENTS`` logits instead."""
+    model = _tiny_fused_model("glm4_moe_lite", monkeypatch)
+    seen = []
+
+    def recording_loss(*args, chunk_mem_const=1, **kwargs):
+        seen.append(chunk_mem_const)
+        return _torch_fused_loss(*args, **kwargs)
+
+    monkeypatch.setattr(cross_entropy, "LigerForCausalLMLoss", recording_loss)
+    input_ids, labels = _batch(model)
+    with torch.no_grad():
+        model(input_ids=input_ids, labels=labels)
+    rows_by_hidden = input_ids.numel() * model.config.hidden_size
+    assert seen == [LOGIT_CHUNK_ELEMENTS // rows_by_hidden]
+    # Inkling-2-Mini's head at 8,192 tokens: 8 chunks of 1,024 rows, where Liger's default runs 64 of 128.
+    assert cross_entropy.fused_chunk_mem_const(torch.empty(8192, 2304, device="meta")) == 7
 
 
 @pytest.mark.parametrize("packed", [False, True], ids=["plain", "packed"])

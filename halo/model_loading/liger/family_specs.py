@@ -281,7 +281,7 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
     # carries no weight and multiplies in the input dtype. `Inkling2SoftcappedSwiGLU` softcaps the gate factor and up
     # half, and positions enter as learned relative logits, so there is no rotary. Both heads (the text tower's and the
     # composite's) cast their logits to fp32 before the softcap; the fused loss takes the softcap and the vocabulary
-    # cut, so a 201,024-column fp32 plane need not exist.
+    # cut, so a 201,024-column fp32 plane need not exist, and is the default.
     LigerFamilySpec(
         model_types=("inkling2_text", "inkling2"),
         modeling_module="transformers.models.inkling2.modeling_inkling2",
@@ -290,14 +290,18 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         rms_norm_kernel="native",
         causal_lm=("Inkling2ForCausalLM", "Inkling2ForConditionalGeneration"),
         fp32_logits=True,
+        flce_default=True,
     ),
-    # Inkling-2-Mini: transformers' copies of Inkling 2's classes, the same norm.
+    # Inkling-2-Mini: transformers' copies of Inkling 2's classes, the same norm and the same two heads.
     LigerFamilySpec(
         model_types=("inkling2_loop_text", "inkling2_loop"),
         modeling_module="transformers.models.inkling2_loop.modeling_inkling2_loop",
         rms_norm=("Inkling2LoopRMSNorm",),
         rms_norm_casting_mode="gemma",
         rms_norm_kernel="native",
+        causal_lm=("Inkling2LoopForCausalLM", "Inkling2LoopForConditionalGeneration"),
+        fp32_logits=True,
+        flce_default=True,
     ),
     # LFM-2, dense and MoE. The only families on the roster whose rotary is Liger's (full head_dim,
     # `rotate_half` over concatenated halves). Their MLPs project through `w1`/`w3`/`w2` with a

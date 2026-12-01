@@ -15,7 +15,13 @@ from liger_kernel.transformers.model.loss_utils import LigerForCausalLMLoss, unp
 from liger_kernel.transformers.model.output_classes import LigerMoeCausalLMOutputWithPast
 from transformers.loss import loss_utils
 
-from halo.kernels.logprobs import LABEL_IGNORE_INDEX, chunked_token_sum, cross_entropy_sum, logit_chunk_rows
+from halo.kernels.logprobs import (
+    LABEL_IGNORE_INDEX,
+    LOGIT_CHUNK_ELEMENTS,
+    chunked_token_sum,
+    cross_entropy_sum,
+    logit_chunk_rows,
+)
 from halo.models.head_transform import HeadTransform, resolve_head_transform, resolve_head_transform_spec
 from halo.models.introspection.config_access import get_config_field
 from halo.models.introspection.unwrapping import base_transformers_model
@@ -119,6 +125,14 @@ def _resolve_router_logits_flag(model: nn.Module, explicit: bool | None, router_
     return True if requested else None
 
 
+def fused_chunk_mem_const(hidden_states: torch.Tensor) -> int:
+    """Liger's ``chunk_mem_const`` for ``hidden_states``: chunks of about ``LOGIT_CHUNK_ELEMENTS`` logits. Liger's own
+    default bounds a chunk's logits by the hidden states' size, which over a large vocabulary and a narrow hidden size
+    means many small chunks, each reading the whole head weight forward and backward, so the loss runs at the weight's
+    bandwidth (Inkling-2-Mini's head: about 87 chunks at any length)."""
+    return max(1, LOGIT_CHUNK_ELEMENTS // max(hidden_states.numel(), 1))
+
+
 def _fused_causal_lm_loss(
     model: nn.Module, transform, hidden_states: torch.Tensor, labels, shift_labels, kwargs: dict
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
@@ -146,6 +160,7 @@ def _fused_causal_lm_loss(
         # Off the head, as a composite wrapper's `config.hidden_size` is the wrapper's.
         hidden_size=weight.shape[-1],
         final_logit_softcapping=transform.softcap,
+        chunk_mem_const=fused_chunk_mem_const(fused_hidden_states),
         **kwargs,
     )
     loss, _, token_accuracy, _ = unpack_cross_entropy_result(result)
@@ -263,6 +278,7 @@ def fused_head_ce_sum(
         softcap=transform.softcap,
         accum_dtype=torch.float32,
         return_predicted_tokens=True,
+        chunk_mem_const=fused_chunk_mem_const(fused_hidden),
     )
     return result.loss, result.predicted_tokens
 

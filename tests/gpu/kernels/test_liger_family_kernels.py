@@ -20,7 +20,7 @@ from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
 from tests.common.ep_reference import compare_grad, ep_layers
 from tests.common.harness import gpu_test_main, record_check
-from tests.common.inkling2 import TINY_INKLING2_TEXT
+from tests.common.inkling2 import TINY_INKLING2_LOOP_TEXT, TINY_INKLING2_TEXT
 from tests.common.liger_appliers import liger_applier
 from tests.common.models import (
     TINY_COHERE2_MOE_CONFIG,
@@ -67,9 +67,10 @@ FUSED_HEAD_FAMILIES = {
     "nemotron_h": TINY_NEMOTRON_H_CONFIG,
     # A softcap and an unpadded vocabulary in the head, both inside the fused loss.
     "inkling2_text": TINY_INKLING2_TEXT,
+    "inkling2_loop_text": TINY_INKLING2_LOOP_TEXT,
 }
 # Inkling 2 keeps its router and short convolutions in fp32, which a whole-model bf16 cast breaks in the stock forward.
-FUSED_HEAD_DTYPES = {"inkling2_text": torch.float32}
+FUSED_HEAD_DTYPES = {"inkling2_text": torch.float32, "inkling2_loop_text": torch.float32}
 
 # Keyed by the text model_type: the composite config ignores flat decoder kwargs, so only the text one builds tiny.
 EP_SHARED_EXPERT_FAMILIES = {"qwen3_5_moe_text": TINY_QWEN35_MOE_CONFIG}

@@ -42,7 +42,7 @@ left unfused, with the reason.
 | Nemotron-H | `nemotron_h` (the `nemotron_h_omni` composite resolves here) | ✅ torch's fused `F.rms_norm` in the Gemma casting mode (`rms_norm_kernel="native"`); not `NemotronHRMSNormGated`, grouped per Mamba group | — no gate half on the experts or `NemotronHMLP` | — its attention takes no rotary | ✅ | ✅ **default**, text-only; [forced off under the composite](#fused-loss-under-a-multimodal-wrapper) |
 | GLM-5.3-Flash | `glm5_next`, `glm5_next_text` | ✅ the two plain norms **+ the GDN gated norm** (fla) | — clamped at `swiglu_limit` | — NoPE text tower | ✅ | — no `*ForCausalLM`; the `*ForConditionalGeneration` head adds the router aux loss after the projection |
 | Inkling | `inkling_text`, `inkling_mm_model` | ✅ | — trained `global_scale` on the MLP output | — no rotary (learned relative bias) | ✅ | — head divides by `logits_mup_width_multiplier` and truncates to `unpadded_vocab_size` |
-| Inkling 2, Inkling-2-Mini | `inkling2_text`, `inkling2`, `inkling2_loop_text`, `inkling2_loop` | ✅ torch's fused `F.rms_norm` in the Gemma casting mode (`rms_norm_kernel="native"`); not the weightless `Inkling2UnweightedRMSNorm` | — softcapped SwiGLU (`Inkling2SoftcappedSwiGLU`) | — no rotary (learned relative logits) | ✅ | — head softcaps the logits at `final_logit_softcapping` and truncates to `unpadded_vocab_size` |
+| Inkling 2, Inkling-2-Mini | `inkling2_text`, `inkling2`, `inkling2_loop_text`, `inkling2_loop` | ✅ torch's fused `F.rms_norm` in the Gemma casting mode (`rms_norm_kernel="native"`); not the weightless `Inkling2UnweightedRMSNorm` | — softcapped SwiGLU (`Inkling2SoftcappedSwiGLU`) | — no rotary (learned relative logits) | ✅ | ✅ **default**, the softcap and the vocabulary cut inside the kernel |
 | LFM-2 / LFM-2 MoE | `lfm2`, `lfm2_moe` | ✅ | — `w1`/`w3`/`w2`, no `act_fn` | ✅ **the only family whose rotary is Liger's** | ✅ | ✅ text-only; [forced off under `lfm2_vl`](#fused-loss-under-a-multimodal-wrapper) |
 | Cohere 2 / Cohere 2 MoE | `cohere2`, `cohere2_moe` | — dense: a mean-subtracting `LayerNorm` with no bias parameter; ✅ MoE `Cohere2MoeRMSNorm`, the live class when `rms_norm_eps` is set (`null` builds the LayerNorm) | ✅ | — GPT-J interleaved, on the sliding and `force_rope` layers | ✅ | ✅ text-only (`logit_scale` folded onto the hidden states); [forced off under `cohere2_vision`](#fused-loss-under-a-multimodal-wrapper) |
 | Step-3.7 Flash | `step3p7`, `step3p5` | ✅ Gemma-style (`offset=1.0`, fp32 weight) | — clamps the activated gate | — partial rotary + llama3 scaling | ✅ | — no `*ForCausalLM`; the `*ForConditionalGeneration` head is the only one |
@@ -110,13 +110,21 @@ cut keeps the head's first rows. It refuses the shapes it cannot reproduce: an `
 fp32 (Nemotron-H and Inkling 2, declared `fp32_logits`) keeps the cast on a forward with no labels, before any softcap,
 so a log-softmax over them runs in the dtype it does unfused.
 
-Inkling 2 declares both of its heads, the text tower's and the composite's (`Inkling2ForConditionalGeneration`, the
-class its releases load as), each softcapped at 30 over the 200,058 unpadded columns. Under
-`fused_linear_cross_entropy: true` the loss holds no logits plane. At Inkling-2-Small's head (4608 x 200,058), forward
-and backward on one RTX 5070 Ti Laptop GPU, the unfused head peaks 3.05, 6.10 and 12.19 GiB above its inputs at
-1,024, 2,048 and 4,096 tokens and the fused loss 1.74 to 1.80 GiB, at the same loss; the fused loss is slower at the
-small sizes there (621 against 168 ms at 1,024 tokens, 591 against 369 ms at 2,048), so the family's default stays
-cross-entropy.
+**Chunk size.** Liger's default chunk holds as many logits as the hidden states hold elements, so over a large
+vocabulary and a narrow hidden size the loss runs many small chunks, each reading the whole head weight forward and
+backward: Inkling-2-Mini's head (2304 x 200,058) runs about 87 at any length, which bounds the loss by the weight's
+bandwidth (320 to 800 ms from 1,024 to 8,192 tokens on an RTX 5070 Ti Laptop GPU). Both fused calls
+(`_fused_causal_lm_loss`, `fused_head_ce_sum`) pass Liger's `chunk_mem_const` so that a chunk holds about
+`LOGIT_CHUNK_ELEMENTS` (2^27) logits (`fused_chunk_mem_const`): eight chunks of 1,024 rows for Mini at 8,192 tokens.
+
+Inkling 2 and Inkling-2-Mini declare both of their heads, the text tower's and the composite's
+(`Inkling2ForConditionalGeneration`, `Inkling2LoopForConditionalGeneration`, the classes their releases load as), each
+softcapped at 30 over the 200,058 unpadded columns, and the fused loss is their default. Forward and backward with the
+head frozen (the LoRA recipes), one RTX 5070 Ti Laptop GPU: at Mini's head the fused loss takes 43, 91 and 187 ms at
+1,024, 2,048 and 4,096 tokens against the unfused head's 83, 173 and 2,625 ms (it spills past 12 GiB), at
+Inkling-2-Small's (4608 x 200,058) 95, 183 and 365 ms against 133, 450 and 4,845 ms. The fused loss peaks at most 0.38
+GiB above its inputs, the unfused head 3.05 GiB per 1,024 tokens. A trainable head adds the weight gradient: 75 ms at
+1,024 tokens on Mini's head, 149 ms on Small's, where Liger's default chunks took 618 ms on both.
 
 There the term would silently leave the objective, so use `moe_balancing: bias_update`, or
 `bias_update_transient` on Qwen3.8-Flash-Next, which has no bias slot. A head that only
