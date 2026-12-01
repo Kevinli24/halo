@@ -9,6 +9,7 @@ from typing import Any
 import torch
 from transformers.modeling_layers import GradientCheckpointingLayer
 
+from halo.models.introspection.loops import layer_passes
 from halo.models.introspection.module_tree import backbone_with_layers, decoder_layers
 from halo.models.introspection.unwrapping import base_transformers_model
 
@@ -27,7 +28,10 @@ PLAN_OFF_REMEDY = (
 class StepMemory:
     """Bytes. ``head_phase_peak`` is the peak before the first backward recompute, ``backward_peak`` before the
     optimizer step; ``layer_recompute_bytes`` is what one layer's recompute leaves allocated (its uncheckpointed saved
-    set) and ``non_torch_bytes`` the memory outside the allocator (CUDA context, DeepEP and NCCL buffers)."""
+    set) and ``non_torch_bytes`` the memory outside the allocator (CUDA context, DeepEP and NCCL buffers).
+    ``pass_recompute_bytes`` holds the largest recompute among each pass's calls, by pass: one entry, the same as
+    ``layer_recompute_bytes``, unless a decoder runs layers several times a forward (Inkling-2-Mini, whose later passes
+    hold their message gates' activations too). A pass with no entry is priced at ``layer_recompute_bytes``."""
 
     peak: int
     head_phase_peak: int
@@ -36,13 +40,15 @@ class StepMemory:
     layer_input_bytes: int
     reserved_peak: int
     non_torch_bytes: int
+    pass_recompute_bytes: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
 class PlanContext:
-    """The rank-uniform facts the refusal rules read, and the fingerprint a recorded plan is valid for."""
+    """The rank-uniform facts the refusal rules and the prediction read, and the fingerprint a recorded plan is valid
+    for. ``layer_calls`` holds each plan layer's calls per forward (:func:`plan_layer_calls`)."""
 
-    num_layers: int
+    layer_calls: tuple[int, ...]
     gradient_checkpointing: bool
     every_n_layers_configured: bool
     offload: bool
@@ -53,8 +59,11 @@ class PlanContext:
     packed_rows: bool
     multimodal_rows: bool
     ep_group_size: int
-    looped_layers: bool
     fingerprint: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def num_layers(self) -> int:
+        return len(self.layer_calls)
 
 
 @dataclass(frozen=True)
@@ -100,11 +109,6 @@ def refusal_reasons(ctx: PlanContext) -> list[str]:
         )
     if ctx.multimodal_rows:
         reasons.append("multimodal rows: vision activations do not scale with the measured text shape")
-    if ctx.looped_layers:
-        reasons.append(
-            "the model loops some of its layers (Inkling-2-Mini): an unchecked looped layer keeps one activation set "
-            "per pass, where the plan prices one per layer"
-        )
     return reasons
 
 
@@ -124,12 +128,27 @@ def checkpointed_layer_count(num_layers: int, every_n_layers: int) -> int:
     return -(-num_layers // every_n_layers)
 
 
-def predict_peak(step: StepMemory, num_layers: int, every_n_layers: int) -> int:
-    """A layer that stops being checkpointed holds ``layer_recompute_bytes - layer_input_bytes`` more through the
-    forward and the backward, and with no layer checkpointed the backward loses its recompute; the optimizer phase,
-    after the activations are freed, is the same under every policy."""
-    checkpointed = checkpointed_layer_count(num_layers, every_n_layers)
-    extra = (num_layers - checkpointed) * (step.layer_recompute_bytes - step.layer_input_bytes)
+def unchecked_bytes(step: StepMemory, layer_calls: tuple[int, ...], every_n_layers: int) -> int:
+    """What the layers a policy leaves unchecked hold more than their checkpoints did: for each of their calls, a
+    looped layer's every pass, that pass's recompute less the checkpoint's input."""
+    passes = step.pass_recompute_bytes
+    held = [
+        (passes[index] if index < len(passes) else step.layer_recompute_bytes) - step.layer_input_bytes
+        for index in range(max(layer_calls, default=0))
+    ]
+    return sum(
+        sum(held[:calls])
+        for index, calls in enumerate(layer_calls)
+        if every_n_layers == CHECKPOINTING_OFF or index % every_n_layers != 0
+    )
+
+
+def predict_peak(step: StepMemory, layer_calls: tuple[int, ...], every_n_layers: int) -> int:
+    """A layer call that stops being checkpointed holds its recompute less its checkpoint's input more through the
+    forward and the backward (:func:`unchecked_bytes`), and with no layer checkpointed the backward loses its
+    recompute; the optimizer phase, after the activations are freed, is the same under every policy."""
+    checkpointed = checkpointed_layer_count(len(layer_calls), every_n_layers)
+    extra = unchecked_bytes(step, layer_calls, every_n_layers)
     head_phase = step.head_phase_peak + extra
     backward = step.backward_peak + extra - (step.layer_recompute_bytes if checkpointed == 0 else 0)
     return max(head_phase, backward, step.peak)
@@ -155,10 +174,12 @@ def plan_budget_bytes(step: StepMemory, total_device_bytes: int, ep_group_size: 
     return device_share * step.peak // max(step.reserved_peak, step.peak)
 
 
-def resolve_policy(step: StepMemory, num_layers: int, budget_bytes: int, floor_index: int = 0) -> tuple[int, int]:
+def resolve_policy(
+    step: StepMemory, layer_calls: tuple[int, ...], budget_bytes: int, floor_index: int = 0
+) -> tuple[int, int]:
     """The least-recompute policy from ``floor_index`` on whose predicted peak fits, with that prediction."""
-    for k in candidate_policies(num_layers)[floor_index:]:
-        predicted = predict_peak(step, num_layers, k)
+    for k in candidate_policies(len(layer_calls))[floor_index:]:
+        predicted = predict_peak(step, layer_calls, k)
         if predicted <= budget_bytes or k == 1:
             return k, predicted
     raise AssertionError("unreachable: full checkpointing is always a candidate")
@@ -194,6 +215,21 @@ def plan_layers(model: torch.nn.Module) -> list[GradientCheckpointingLayer]:
     backbone = backbone_with_layers(base_transformers_model(model))
     layers = list(decoder_layers(backbone)) if backbone is not None else []
     return layers if all(isinstance(layer, GradientCheckpointingLayer) for layer in layers) else []
+
+
+def plan_layer_calls(model: torch.nn.Module) -> tuple[int, ...]:
+    """Each plan layer's calls per forward: one, or a looped decoder layer's pass count (Inkling-2-Mini), whose every
+    pass keeps an activation set once the layer is unchecked."""
+    num_layers = len(plan_layers(model))
+    calls = layer_passes(model.config)
+    if len(calls) == num_layers:
+        return calls
+    if num_layers and any(count > 1 for count in calls):
+        raise ValueError(
+            f"{type(model).__name__} loops some of its {len(calls)} decoder layers, but the plan holds {num_layers} "
+            f"layers, so their calls per forward cannot be priced. {PLAN_OFF_REMEDY}."
+        )
+    return (1,) * num_layers
 
 
 def apply_checkpointing_policy(model: torch.nn.Module, every_n_layers: int) -> int:

@@ -30,12 +30,12 @@ from halo.models.gradient_checkpointing_plan import (
     candidate_policies,
     fingerprint_mismatches,
     plan_budget_bytes,
+    plan_layer_calls,
     plan_layers,
     recompute_floor_index,
     reject_unplannable_run,
     resolve_policy,
 )
-from halo.models.introspection.loops import is_looped
 from halo.runtime.consensus import (
     DeferredRankFailure,
     barrier_on_exit,
@@ -85,20 +85,25 @@ CUDA_MEMORY = MemoryReader(
 class StepMemoryProbe:
     """One step's :class:`~halo.models.gradient_checkpointing_plan.StepMemory`, from a wrapper on every plan layer's
     checkpoint function, inside the recompute scope it installs: the peak at each micro-step's first backward
-    recompute, each recompute's allocation delta, a checkpoint's input size and the peak before the optimizer step.
-    transformers checkpoints a layer's ``forward``, inside its module hooks, so only the checkpointed function runs again
-    in the recompute. Early stop is off for the step, so a non-reentrant recompute runs to its layer's end."""
+    recompute, each recompute's allocation delta and its pass (a looped layer runs once per pass), a checkpoint's input
+    size and the peak before the optimizer step. transformers checkpoints a layer's ``forward``, inside its module
+    hooks, so only the checkpointed function runs again in the recompute. Early stop is off for the step, so a
+    non-reentrant recompute runs to its layer's end."""
 
     def __init__(self, model, reader: MemoryReader):
         self._reader = reader
         self._head_phase_peak = 0
         self._backward_peak: int | None = None
         self._recompute: list[int] = []
+        self._pass_recompute: list[int] = []
+        # This micro-step's calls of each layer, forward and recomputed: the backward recomputes them last pass first.
+        self._forward_calls: dict[object, int] = {}
+        self._recomputed_calls: dict[object, int] = {}
         self._layer_input = 0
         self._in_backward_recompute = False
         self._checkpoint_funcs = {layer: layer._gradient_checkpointing_func for layer in plan_layers(model)}
         for layer, checkpoint in self._checkpoint_funcs.items():
-            layer._gradient_checkpointing_func = self._measuring(checkpoint)
+            layer._gradient_checkpointing_func = self._measuring(layer, checkpoint)
         self._early_stop = torch.utils.checkpoint.set_checkpoint_early_stop(False)
         self._early_stop.__enter__()
         reader.reset_peak()
@@ -124,20 +129,25 @@ class StepMemoryProbe:
             layer_input_bytes=self._layer_input,
             reserved_peak=self._reader.reserved_peak(),
             non_torch_bytes=self._reader.non_torch(),
+            pass_recompute_bytes=tuple(self._pass_recompute),
         )
 
-    def _measuring(self, checkpoint: Callable) -> Callable:
+    def _measuring(self, layer, checkpoint: Callable) -> Callable:
         """``functools.wraps`` keeps the scoped marker and the ``__wrapped__`` chain to the installed ``partial``."""
 
         @functools.wraps(checkpoint)
         def measuring(function: Callable, *args, **kwargs):
-            return checkpoint(functools.partial(self._measure, function), *args, **kwargs)
+            return checkpoint(functools.partial(self._measure, layer, function), *args, **kwargs)
 
         return measuring
 
-    def _measure(self, function: Callable, *args, **kwargs):
+    def _measure(self, layer, function: Callable, *args, **kwargs):
         if not in_backward_pass():
+            if self._in_backward_recompute:  # the next micro-step's forward
+                self._forward_calls.clear()
+                self._recomputed_calls.clear()
             self._in_backward_recompute = False
+            self._forward_calls[layer] = self._forward_calls.get(layer, 0) + 1
             if args and isinstance(args[0], torch.Tensor):
                 self._layer_input = args[0].untyped_storage().nbytes()
             return function(*args, **kwargs)
@@ -146,16 +156,23 @@ class StepMemoryProbe:
             self._in_backward_recompute = True
         start = self._reader.allocated()
         output = function(*args, **kwargs)
-        self._recompute.append(self._reader.allocated() - start)
+        recompute = self._reader.allocated() - start
+        self._recompute.append(recompute)
+        recomputed = self._recomputed_calls.get(layer, 0)
+        self._recomputed_calls[layer] = recomputed + 1
+        pass_index = max(self._forward_calls.get(layer, 1) - 1 - recomputed, 0)
+        self._pass_recompute.extend([0] * (pass_index + 1 - len(self._pass_recompute)))
+        self._pass_recompute[pass_index] = max(self._pass_recompute[pass_index], recompute)
         return output
 
 
 def step_memory_across_ranks(local: StepMemory) -> StepMemory:
     """COLLECTIVE, one all-reduce: the input takes the world MIN and the rest the MAX, since the prediction shrinks
     with the input and grows with the peaks and recompute bytes, and the budget shrinks with non-torch bytes and the
-    reserved ratio. The ratio is each rank's own; the world's reserved peak is the world peak at the largest."""
+    reserved ratio. The ratio is each rank's own; the world's reserved peak is the world peak at the largest. Every
+    rank reads as many passes, as each runs the same layers."""
     ratio = -(-local.reserved_peak * RESERVED_RATIO_SCALE // max(local.peak, 1))
-    peak, head, backward, recompute, neg_input, world_ratio, non_torch = rank_max(
+    peak, head, backward, recompute, neg_input, world_ratio, non_torch, *passes = rank_max(
         [
             local.peak,
             local.head_phase_peak,
@@ -164,10 +181,11 @@ def step_memory_across_ranks(local: StepMemory) -> StepMemory:
             -local.layer_input_bytes,
             ratio,
             local.non_torch_bytes,
+            *local.pass_recompute_bytes,
         ]
     )
     reserved = -(-peak * world_ratio // RESERVED_RATIO_SCALE)
-    return StepMemory(peak, head, backward, recompute, -neg_input, reserved, non_torch)
+    return StepMemory(peak, head, backward, recompute, -neg_input, reserved, non_torch, tuple(passes))
 
 
 def agree_plan(plan: GradientCheckpointingPlan) -> None:
@@ -238,7 +256,7 @@ def build_plan_context(
     """The refusal facts of this run, ``packed_rows`` and ``multimodal_rows`` as its collator builds them."""
     gc_kwargs = training_config.gradient_checkpointing_kwargs or {}
     return PlanContext(
-        num_layers=len(plan_layers(model)),
+        layer_calls=plan_layer_calls(model),
         gradient_checkpointing=bool(training_config.gradient_checkpointing),
         every_n_layers_configured="every_n_layers" in gc_kwargs,
         offload=bool(gc_kwargs.get("offload", False)),
@@ -249,7 +267,6 @@ def build_plan_context(
         packed_rows=packed_rows,
         multimodal_rows=multimodal_rows,
         ep_group_size=parallelism_config.ep_group_size,
-        looped_layers=is_looped(model.config),
     )
 
 
@@ -316,13 +333,10 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
             return
         reading, self._probe = self._probe.close(), None
         # Joined before the reduce: a rank raising alone would strand its peers in it.
-        reject_across_ranks(
-            None if reading is not None else "no checkpointed layer recomputed in the measured step",
-            "The checkpointing plan's measurement",
-        )
+        reject_across_ranks(self._unusable_reading(reading), "The checkpointing plan's measurement")
         world = step_memory_across_ranks(reading)
         budget = plan_budget_bytes(world, self.total_device_bytes, self.context.ep_group_size)
-        every_n, predicted = resolve_policy(world, self.context.num_layers, budget, self.floor_index)
+        every_n, predicted = resolve_policy(world, self.context.layer_calls, budget, self.floor_index)
         self.plan = GradientCheckpointingPlan(every_n_layers=every_n, fingerprint=self.context.fingerprint)
         agree_plan(self.plan)
         apply_checkpointing_policy(model, every_n)
@@ -334,12 +348,30 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
                 if self.floor_index
                 else ""
             )
+            by_pass = (
+                f", by pass {' / '.join(f'{held / gib:.3f}' for held in world.pass_recompute_bytes)}"
+                if len(world.pass_recompute_bytes) > 1
+                else ""
+            )
             logger.info(
                 f"Checkpointing plan at step {state.global_step}: every_n_layers={every_n} (0 = off{floor}), "
                 f"predicted peak {predicted / gib:.2f} GiB allocated against a {budget / gib:.2f} GiB budget (fully "
                 f"checkpointed: peak {world.peak / gib:.2f} GiB, reserved {world.reserved_peak / gib:.2f} GiB, one "
-                f"layer's activations {world.layer_recompute_bytes / gib:.3f} GiB)."
+                f"layer's activations {world.layer_recompute_bytes / gib:.3f} GiB{by_pass})."
             )
+
+    def _unusable_reading(self, reading: StepMemory | None) -> str | None:
+        """Why the measured step prices no plan. The pass count sizes the world reduce, so a rank that read another
+        would break it, and a layer running more often than the config declares would be priced too low."""
+        if reading is None:
+            return "no checkpointed layer recomputed in the measured step"
+        passes, declared = len(reading.pass_recompute_bytes), max(self.context.layer_calls, default=0)
+        if passes != declared:
+            return (
+                f"the layers' pass count read in the measured step is {passes}, where the model's config declares "
+                f"{declared}. {PLAN_OFF_REMEDY}"
+            )
+        return None
 
     def on_train_end(self, args, state, control, **kwargs):
         if self.plan is not None:
