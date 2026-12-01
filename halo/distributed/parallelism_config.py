@@ -158,7 +158,9 @@ class ParallelismConfig:
             )
         if self.frozen_quantized_experts:
             needs = {
-                "expert_parallel_size >= 2": self.ep_size >= 2,
+                # The EP layers hold the banks: an EP group applies them, or grouped GEMM alone at
+                # expert_parallel_size 1, where each rank keeps every expert's packed bank.
+                "expert_parallel_size >= 2 or use_grouped_gemm: true": self.needs_ep_layers,
                 # A bank is sliced on the expert axis only, so every expert-TP rank would hold the full FFN width.
                 "expert_tensor_parallel_size: 1": self.expert_tp_size == 1,
                 "ep_lazy_loading: true": self.ep_lazy_loading,

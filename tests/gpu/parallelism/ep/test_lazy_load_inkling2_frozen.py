@@ -1,6 +1,7 @@
 #!/usr/bin/env python
 """Lazy EP loading of an Inkling 2 or Inkling-2-Mini (``--family inkling2_loop``) release-layout checkpoint (NVFP4 +
-MXFP8 experts) with frozen_quantized_experts:
+MXFP8 experts) with frozen_quantized_experts, at EP of the world size (``--world-size 1``: one GPU at EP 1, every
+expert's bank on it):
 each rank's banks hold its expert slice of the packed release tensors and dequantize to the reference weights, every
 other tensor loads as from_pretrained loads it, the loss is the reference model's, and a backward step trains the
 expert adapters while the banks stay untouched.
@@ -52,6 +53,7 @@ FAMILIES = {
 }
 parser = argparse.ArgumentParser()
 parser.add_argument("--family", choices=sorted(FAMILIES), default="inkling2")
+parser.add_argument("--world-size", type=int, default=None, help="pin the world size (1: EP 1 on one GPU)")
 ARGS = parser.parse_args()
 MODEL_CLASS, EP_LAYER, TEXT, MXFP8_LAYERS, LOOP = FAMILIES[ARGS.family]
 
@@ -157,7 +159,8 @@ def run(ctx):
     return {"checks": checks, "metrics": metrics}
 
 
-main = gpu_test_main(min_world_size=2, prefix=f"lazy_load_{ARGS.family}_frozen")(run)
+_WIDTH = {"min_world_size": 2} if ARGS.world_size is None else {"exact_world_size": ARGS.world_size}
+main = gpu_test_main(**_WIDTH, prefix=f"lazy_load_{ARGS.family}_frozen")(run)
 
 if __name__ == "__main__":
     main()

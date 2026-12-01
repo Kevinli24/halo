@@ -243,7 +243,9 @@ def _dispatch_model_loading(
         if is_global_main_process():
             logger.info(f"Model loaded with EP+CP (ep={pc.ep_size}, cp={pc.cp_size})")
         return model
-    if pc.has_ep_group:
+    # Frozen experts at expert_parallel_size 1 too: only the lazy EP loader keeps the release's packed experts, where
+    # from_pretrained would dequantize them to bf16.
+    if pc.has_ep_group or pc.frozen_quantized_experts:
         model = load_ep_model(*rung, preserve_checkpoint_precision=preserve_checkpoint_precision)
         if is_global_main_process():
             logger.info(
