@@ -17,7 +17,7 @@ import torch.nn.functional as F
 from torch.autograd import Function
 
 from halo.kernels.grouped_mm import grouped_mm_grads
-from halo.kernels.lowp.dequant_triton import FUSED_DEQUANT_BLOCK, dequantize_bank_triton, supports_fused_dequant
+from halo.kernels.lowp.dequant_triton import FUSED_DEQUANT_MIN_BLOCK, dequantize_bank_triton, supports_fused_dequant
 from halo.kernels.lowp.quantization import FORMAT_BLOCK_SIZE, BlockScaledTensor, dequantize
 from halo.kernels.lowp.spec import QuantFormat
 from halo.log import warn_once
@@ -87,7 +87,7 @@ class FrozenExpertBank:
                 "multiple of %d.",
                 self.quant_format,
                 self.in_features,
-                FUSED_DEQUANT_BLOCK,
+                FUSED_DEQUANT_MIN_BLOCK,
             )
         packed = self.quant_format == "nvfp4"
         out = torch.empty(

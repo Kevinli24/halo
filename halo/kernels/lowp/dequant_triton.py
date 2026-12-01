@@ -9,8 +9,11 @@ import triton.language as tl
 from halo.kernels.lowp.fake_quant_triton import mul_rn, pow2
 from halo.kernels.lowp.quantization import E8M0_BIAS, E8M0_NAN
 
-# Output columns per program: a multiple of both formats' block sizes (16, 32) that divides 2304 and 4608.
+# Output columns per program: the widest of these, each a multiple of both formats' block sizes (16, 32), that divides
+# K: 256 at Inkling-2-Small's 2304 and 4608, 128 at Inkling-2-Mini's down projection (K = 1152).
 FUSED_DEQUANT_BLOCK = 256
+FUSED_DEQUANT_MIN_BLOCK = 32
+_BLOCK_WIDTHS = (FUSED_DEQUANT_BLOCK, 128, 64, FUSED_DEQUANT_MIN_BLOCK)
 # Rows per program and its warps: one row per program left an H200 at a quarter of its copy bandwidth (1.07 TB/s
 # NVFP4, 1.28 MXFP8, against 4.24); four rows on two warps reach 2.65 and 3.54 TB/s, bit-identical.
 _ROWS = 4
@@ -86,8 +89,13 @@ def _mxfp8_bank_kernel(
 
 def supports_fused_dequant(data: torch.Tensor, in_features: int) -> bool:
     """Whether :func:`dequantize_bank_triton` takes a bank of packed ``data`` and ``in_features`` (``K``) columns:
-    on CUDA, at ``K`` a multiple of :data:`FUSED_DEQUANT_BLOCK`."""
-    return data.is_cuda and in_features % FUSED_DEQUANT_BLOCK == 0
+    on CUDA, at ``K`` a multiple of :data:`FUSED_DEQUANT_MIN_BLOCK`."""
+    return data.is_cuda and in_features % FUSED_DEQUANT_MIN_BLOCK == 0
+
+
+def fused_dequant_block(in_features: int) -> int:
+    """A program's columns at ``K``: the widest tile dividing it."""
+    return next(width for width in _BLOCK_WIDTHS if in_features % width == 0)
 
 
 def dequantize_bank_triton(
@@ -100,12 +108,13 @@ def dequantize_bank_triton(
     in_features = data.shape[2] * (2 if quant_format == "nvfp4" else 1)
     if not supports_fused_dequant(data, in_features):
         raise ValueError(
-            f"the fused dequant takes a CUDA bank at K a multiple of {FUSED_DEQUANT_BLOCK}, got K={in_features} on "
+            f"the fused dequant takes a CUDA bank at K a multiple of {FUSED_DEQUANT_MIN_BLOCK}, got K={in_features} on "
             f"{data.device}"
         )
     out = torch.empty((num_experts, rows_per_expert, in_features), dtype=torch.bfloat16, device=data.device)
     total_rows = num_experts * rows_per_expert
-    grid = (triton.cdiv(total_rows, _ROWS), in_features // FUSED_DEQUANT_BLOCK)
+    block = fused_dequant_block(in_features)
+    grid = (triton.cdiv(total_rows, _ROWS), in_features // block)
     if quant_format == "nvfp4":
         _nvfp4_bank_kernel[grid](
             data.contiguous(),
@@ -115,7 +124,7 @@ def dequantize_bank_triton(
             rows_per_expert,
             total_rows,
             K=in_features,
-            BLOCK_K=FUSED_DEQUANT_BLOCK,
+            BLOCK_K=block,
             ROWS=_ROWS,
             num_warps=_WARPS,
         )
@@ -126,7 +135,7 @@ def dequantize_bank_triton(
             out,
             total_rows,
             K=in_features,
-            BLOCK_K=FUSED_DEQUANT_BLOCK,
+            BLOCK_K=block,
             ROWS=_ROWS,
             num_warps=_WARPS,
         )
