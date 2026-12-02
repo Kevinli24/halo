@@ -84,12 +84,14 @@ def _gate_projection(linear: nn.Module, inputs: torch.Tensor) -> torch.Tensor:
 def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tensor) -> torch.Tensor:
     """Inkling-2-Mini's ``(1 - forget) * hidden + gain * message``. Upstream runs the two gate projections on fp32
     inputs against the weights it pins to fp32, which the run dtype casts. On CUDA the norms and the combine around the
-    three projections run fused (``halo/kernels/message_gate.py``)."""
+    three projections run fused (``halo/kernels/message_gate.py``), and the states between them stay at the
+    projections' dtypes: the eager path's fp32 round trips between them change no value."""
     if hidden_states.is_cuda:
         gate_input = norm_pair(hidden_states, message, self.norm.eps, self.down_proj.weight.dtype)
-        gate_hidden_states = self.down_proj(gate_input).float()
-        forget_logits = _gate_projection(self.forget_gate_proj, gate_hidden_states)
-        message_logits = _gate_projection(self.message_gate_proj, gate_hidden_states)
+        # One cast feeds both gate projections, so their gradients still meet before it, as on the eager path.
+        gate_hidden_states = self.down_proj(gate_input).to(self.forget_gate_proj.weight.dtype)
+        forget_logits = self.forget_gate_proj(gate_hidden_states)
+        message_logits = self.message_gate_proj(gate_hidden_states.to(self.message_gate_proj.weight.dtype))
         return gate_combine(forget_logits, message_logits, hidden_states, message)
     hidden_states, message = hidden_states.float(), message.float()
     gate_hidden_states = torch.cat([self.norm(hidden_states), self.norm(message)], dim=-1)
