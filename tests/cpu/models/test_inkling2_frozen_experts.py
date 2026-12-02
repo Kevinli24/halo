@@ -221,17 +221,10 @@ def test_frozen_quantized_experts_builds_beside_an_ep_group(expert_lora):
     assert config.frozen_quantized_experts
 
 
-@pytest.mark.parametrize("world_size", [1, 2], ids=["one_gpu", "data_parallel"])
-def test_frozen_quantized_experts_builds_at_expert_parallel_size_one(world_size):
-    """Grouped GEMM alone applies the EP layers that hold the banks, so one GPU trains over the packed release."""
-    config = make_parallelism_config(world_size=world_size, gpus_per_node=world_size, **{**_FROZEN_OK, "ep_size": 1})
-    assert config.frozen_quantized_experts and config.ep_size == 1 and config.needs_ep_layers
-
-
 @pytest.mark.parametrize(
     ("override", "named"),
     [
-        ({"ep_size": 1, "use_grouped_gemm": False}, "expert_parallel_size >= 2 or use_grouped_gemm: true"),
+        ({"ep_size": 1}, "expert_parallel_size >= 2"),
         ({"expert_tp_size": 2}, "expert_tensor_parallel_size: 1"),
         ({"ep_lazy_loading": False}, "ep_lazy_loading: true"),
         ({"merge_expert_lora_on_save": True}, "merge_expert_lora_on_save: false"),

@@ -1,7 +1,6 @@
 #!/usr/bin/env python
 """Save and exact resume of a PEFT attention adapter beside expert LoRA over frozen quantized expert banks (the Inkling 2
-release layout, or Inkling-2-Mini's with ``--family inkling2_loop``) at EP 2, or at EP 1 on one GPU with ``--ep-size 1``,
-the shipped expert-LoRA recipe's targets.
+release layout) at EP=2, the shipped expert-LoRA recipe's targets.
 
 A checkpoint holds both halves and no bank tensor: the banks reload from the release. A resume at the saved step,
 started from zeroed live adapters, must replay the later steps of the uninterrupted run; a half the restore missed
@@ -11,7 +10,6 @@ Both phases share one model load, since a second EP model in one process deadloc
 groups.
 """
 
-import argparse
 import os
 import random
 
@@ -31,25 +29,19 @@ from tests.common.adapters import load_peft_model_from_config, peft_model_config
 from tests.common.distributed import cleanup_dirs, shared_scratch_dir
 from tests.common.ep_reference import ep_layers
 from tests.common.harness import gpu_test_main
-from tests.common.inkling2 import TINY_INKLING2_LOOP_TEXT, TINY_INKLING2_TEXT, write_tiny_inkling2_release
+from tests.common.inkling2 import TINY_INKLING2_TEXT, write_tiny_inkling2_release
 from tests.common.rank_log import log
 from tests.common.tiny_models import word_level_tokenizer
 from tests.common.tolerances import TOL
 from tests.common.training_checks import snapshot_trainable, step_losses
 
-parser = argparse.ArgumentParser()
-parser.add_argument("--family", choices=("inkling2", "inkling2_loop"), default="inkling2")
-parser.add_argument("--ep-size", type=int, default=2)
-ARGS = parser.parse_args()
-EP_SIZE = ARGS.ep_size
-LOOP = ARGS.family == "inkling2_loop"
-TEXT = TINY_INKLING2_LOOP_TEXT if LOOP else TINY_INKLING2_TEXT
+EP_SIZE = 2
 SAVE_AT_STEP = 2
 MAX_STEPS = 4
 MAX_SEQ_LENGTH = 64
 LEARNING_RATE = 1e-3
 SEED = 42
-WORDS = [f"w{i}" for i in range(TEXT["unpadded_vocab_size"] - 2)]
+WORDS = [f"w{i}" for i in range(TINY_INKLING2_TEXT["unpadded_vocab_size"] - 2)]
 # The shipped Inkling 2 expert-LoRA recipe's: the linear inside o_proj for PEFT, the experts peeled into native adapters.
 LORA_TARGET_MODULES = ["o_proj.linear", "gate_up_proj", "down_proj"]
 
@@ -97,11 +89,11 @@ def _relative_l2(actual: dict[str, torch.Tensor], expected: dict[str, torch.Tens
 
 def run(ctx) -> dict:
     torch.cuda.set_device(ctx.device)
-    release_dir = shared_scratch_dir(f"{ARGS.family}_frozen_resume_release")
-    reference_dir = shared_scratch_dir(f"{ARGS.family}_frozen_resume_reference")
+    release_dir = shared_scratch_dir("inkling2_frozen_resume_release")
+    reference_dir = shared_scratch_dir("inkling2_frozen_resume_reference")
     if ctx.rank == 0:
         ctx.on_teardown(lambda: cleanup_dirs(release_dir, reference_dir))
-        write_tiny_inkling2_release(release_dir, reference_dir, seed=SEED, loop=LOOP)
+        write_tiny_inkling2_release(release_dir, reference_dir, seed=SEED)
         word_level_tokenizer(WORDS).save_pretrained(release_dir)
     ctx.barrier()
     # EP writes the gathered adapter to one directory, which every rank's restore reads.
@@ -197,7 +189,7 @@ def run(ctx) -> dict:
     }
 
 
-main = gpu_test_main(exact_world_size=EP_SIZE, prefix=f"lora_frozen_banks_resume_{ARGS.family}_ep{EP_SIZE}")(run)
+main = gpu_test_main(exact_world_size=EP_SIZE, prefix="lora_frozen_banks_resume")(run)
 
 if __name__ == "__main__":
     main()

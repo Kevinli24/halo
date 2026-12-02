@@ -8,13 +8,7 @@ import torch
 import torch.nn.functional as F
 
 from halo.kernels.lowp import dequant_triton, frozen_bank
-from halo.kernels.lowp.dequant_triton import (
-    FUSED_DEQUANT_BLOCK,
-    FUSED_DEQUANT_MIN_BLOCK,
-    dequantize_bank_triton,
-    fused_dequant_block,
-    supports_fused_dequant,
-)
+from halo.kernels.lowp.dequant_triton import FUSED_DEQUANT_BLOCK, dequantize_bank_triton, supports_fused_dequant
 from halo.kernels.lowp.frozen_bank import FrozenExpertBank, frozen_bank_grouped_mm, warm_fused_dequant_kernels
 
 # e2m1 codes 0..15, low nibble first: what the Inkling 2 release, and every engine serving it, decodes.
@@ -134,37 +128,27 @@ def fused_launches(monkeypatch):
     return launches
 
 
-# An NVFP4 width (three 16-element blocks) off every tile, which are multiples of MXFP8's 32.
-_OFF_WIDTH = 48
-
-
 @pytest.mark.parametrize(
     ("on_cuda", "in_features", "expected"),
     [
         (True, FUSED_DEQUANT_BLOCK, True),
         (True, 18 * FUSED_DEQUANT_BLOCK, True),
-        (True, 1152, True),  # Inkling-2-Mini's down projection
-        (True, FUSED_DEQUANT_BLOCK + FUSED_DEQUANT_MIN_BLOCK, True),
-        (True, _OFF_WIDTH, False),
+        (True, FUSED_DEQUANT_BLOCK // 2, False),
+        (True, FUSED_DEQUANT_BLOCK + 32, False),
         (False, FUSED_DEQUANT_BLOCK, False),
     ],
 )
-def test_the_fused_dequant_takes_cuda_banks_at_a_multiple_of_its_narrowest_block(on_cuda, in_features, expected):
+def test_the_fused_dequant_takes_cuda_banks_at_a_multiple_of_its_block(on_cuda, in_features, expected):
     data = torch.zeros((1, 1, in_features // 2), dtype=torch.uint8)
     assert supports_fused_dequant(data.as_subclass(_CudaTensor) if on_cuda else data, in_features) is expected
 
 
-@pytest.mark.parametrize(("in_features", "block"), [(4608, 256), (2304, 256), (1152, 128), (96, 32)])
-def test_a_program_takes_the_widest_tile_dividing_the_width(in_features, block):
-    assert fused_dequant_block(in_features) == block
-
-
-@pytest.mark.parametrize("in_features", [FUSED_DEQUANT_BLOCK, _OFF_WIDTH])
+@pytest.mark.parametrize("in_features", [FUSED_DEQUANT_BLOCK, FUSED_DEQUANT_BLOCK // 2])
 def test_the_fused_launcher_refuses_a_bank_its_predicate_rejects(in_features):
     """A CPU bank at the fused width is refused by the same rule the bank dispatches on, before any launch."""
     bank = _random_nvfp4_bank(experts=2, n=2, k=in_features)
     assert not supports_fused_dequant(bank.data, bank.in_features)
-    with pytest.raises(ValueError, match=f"multiple of {FUSED_DEQUANT_MIN_BLOCK}"):
+    with pytest.raises(ValueError, match=f"multiple of {FUSED_DEQUANT_BLOCK}"):
         dequantize_bank_triton(bank.data, bank.scales, bank.global_scale, "nvfp4")
 
 
@@ -189,7 +173,7 @@ def test_a_cuda_bank_hands_the_fused_kernel_its_expert_slices(make_bank, fused_l
 
 def test_a_cuda_bank_off_the_fused_width_warns_once_and_dequantizes_eagerly(fused_launches, caplog, monkeypatch):
     monkeypatch.setattr(frozen_bank, "_eager_cuda_banks_warned", set())
-    plain = _random_nvfp4_bank(experts=3, n=4, k=_OFF_WIDTH)
+    plain = _random_nvfp4_bank(experts=3, n=4, k=FUSED_DEQUANT_BLOCK // 2)
     bank = _on_fake_cuda(plain)
     with caplog.at_level(logging.WARNING, logger=frozen_bank.__name__):
         first = bank.dequantize_linear()
@@ -197,13 +181,13 @@ def test_a_cuda_bank_off_the_fused_width_warns_once_and_dequantizes_eagerly(fuse
     assert not fused_launches
     torch.testing.assert_close(first, _reference_nvfp4(plain), rtol=0, atol=0)
     (record,) = caplog.records
-    assert f"K={_OFF_WIDTH}" in record.getMessage()
-    assert f"multiple of {FUSED_DEQUANT_MIN_BLOCK}" in record.getMessage()
+    assert f"K={FUSED_DEQUANT_BLOCK // 2}" in record.getMessage()
+    assert f"multiple of {FUSED_DEQUANT_BLOCK}" in record.getMessage()
 
 
 def test_a_cpu_bank_takes_the_eager_path_without_a_warning(fused_launches, caplog, monkeypatch):
     monkeypatch.setattr(frozen_bank, "_eager_cuda_banks_warned", set())
-    bank = _random_nvfp4_bank(experts=2, n=4, k=_OFF_WIDTH)
+    bank = _random_nvfp4_bank(experts=2, n=4, k=FUSED_DEQUANT_BLOCK // 2)
     with caplog.at_level(logging.WARNING, logger=frozen_bank.__name__):
         bank.dequantize_linear()
     assert not fused_launches and not caplog.records
@@ -219,7 +203,7 @@ def test_the_warm_up_launches_one_expert_per_format_and_width(fused_launches):
         _on_fake_cuda(_random_nvfp4_bank(3, 2, wide, seed=1)),
         _on_fake_cuda(_random_mxfp8_bank(3, 2, narrow)),
         _random_mxfp8_bank(3, 2, wide),
-        _on_fake_cuda(_random_nvfp4_bank(3, 2, _OFF_WIDTH)),
+        _on_fake_cuda(_random_mxfp8_bank(3, 2, FUSED_DEQUANT_BLOCK // 2)),
     ]
     warm_fused_dequant_kernels(iter(banks))
     launched = [

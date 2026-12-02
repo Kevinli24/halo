@@ -9,15 +9,8 @@ import triton.language as tl
 from halo.kernels.lowp.fake_quant_triton import mul_rn, pow2
 from halo.kernels.lowp.quantization import E8M0_BIAS, E8M0_NAN
 
-# Output columns per program: the widest of these, each a multiple of both formats' block sizes (16, 32), that divides
-# K: 256 at Inkling-2-Small's 2304 and 4608, 128 at Inkling-2-Mini's down projection (K = 1152).
+# Output elements per program: a multiple of both formats' block sizes (16, 32) that divides 2304 and 4608.
 FUSED_DEQUANT_BLOCK = 256
-FUSED_DEQUANT_MIN_BLOCK = 32
-_BLOCK_WIDTHS = (FUSED_DEQUANT_BLOCK, 128, 64, FUSED_DEQUANT_MIN_BLOCK)
-# Rows per program and its warps: one row per program left an H200 at a quarter of its copy bandwidth (1.07 TB/s
-# NVFP4, 1.28 MXFP8, against 4.24); four rows on two warps reach 2.65 and 3.54 TB/s, bit-identical.
-_ROWS = 4
-_WARPS = 2
 # A kernel reads a module-level value only as a constexpr.
 _E8M0_BIAS = tl.constexpr(E8M0_BIAS)
 _E8M0_NAN = tl.constexpr(E8M0_NAN)
@@ -25,77 +18,50 @@ _E8M0_NAN = tl.constexpr(E8M0_NAN)
 
 @triton.jit
 def _e2m1(code):
-    """fp32 value of each e2m1 code (bit 3 the sign): 0, 0.5, 1, 1.5, 2, 3, 4, 6, built from its bits: magnitude 1 is
-    0.5, magnitude ``m >= 2`` is ``2^(e-1) (1 + b/2)`` for ``m = (e, b)`` (exponent field ``e + 126``, top mantissa bit
-    ``b``), and the sign bit lands on zero too, as eager's multiply by -1 makes code 8 -0."""
+    """fp32 value of each e2m1 code (bit 3 the sign): 0, 0.5, 1, 1.5, 2, 3, 4, 6."""
     magnitude = code & 7
-    bits = tl.where(
-        magnitude >= 2,
-        (((magnitude >> 1) + 126) << 23) | ((magnitude & 1) << 22),
-        tl.where(magnitude == 1, 126 << 23, 0),
-    )
-    return (bits | ((code & 8) << 28)).to(tl.float32, bitcast=True)
+    exponent = magnitude >> 1
+    mantissa = (magnitude & 1).to(tl.float32)
+    value = tl.where(exponent == 0, mantissa * 0.5, (1.0 + mantissa * 0.5) * pow2(exponent - 1))
+    # A multiply by the sign, as eager applies it: code 8 is -0.
+    return value * tl.where(code >= 8, -1.0, 1.0)
 
 
 # One binary per ``K``: a one-expert slice hands in a 1-row count or a global scale off 16-byte alignment, and
 # neither compiles another.
-@triton.jit(do_not_specialize=["rows_per_expert", "total_rows"], do_not_specialize_on_alignment=["global_ptr"])
+@triton.jit(do_not_specialize=["rows_per_expert"], do_not_specialize_on_alignment=["global_ptr"])
 def _nvfp4_bank_kernel(
-    data_ptr,
-    scales_ptr,
-    global_ptr,
-    out_ptr,
-    rows_per_expert,
-    total_rows,
-    K: tl.constexpr,
-    BLOCK_K: tl.constexpr,
-    ROWS: tl.constexpr,
+    data_ptr, scales_ptr, global_ptr, out_ptr, rows_per_expert, K: tl.constexpr, BLOCK_K: tl.constexpr
 ):
-    """Rows ``[row0, row0 + ROWS)`` of ``[E * N, K]``, columns ``[col0, col0 + BLOCK_K)``: low nibble first, a fp8
-    scale per 16 elements times the row's expert's fp32 global scale, as eager multiplies them."""
-    rows = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS).to(tl.int64)
+    """Row ``row`` of ``[E * N, K]``, columns ``[col0, col0 + BLOCK_K)``: low nibble first, a fp8 scale per 16
+    elements times the expert's fp32 global scale, as eager multiplies them."""
+    row = tl.program_id(0).to(tl.int64)
     col0 = tl.program_id(1) * BLOCK_K
-    live = rows[:, None] < total_rows
-    packed = tl.load(
-        data_ptr + rows[:, None] * (K // 2) + col0 // 2 + tl.arange(0, BLOCK_K // 2)[None, :], mask=live
-    ).to(tl.int32)
-    elements = tl.reshape(tl.join(_e2m1(packed & 0x0F), _e2m1(packed >> 4)), [ROWS, BLOCK_K // 16, 16])
-    scales = tl.load(
-        scales_ptr + rows[:, None] * (K // 16) + col0 // 16 + tl.arange(0, BLOCK_K // 16)[None, :], mask=live
-    ).to(tl.float32)
-    scales = mul_rn(scales, tl.load(global_ptr + rows // rows_per_expert, mask=rows < total_rows)[:, None])
-    out = tl.reshape(mul_rn(elements, scales[:, :, None]), [ROWS, BLOCK_K])
-    tl.store(out_ptr + rows[:, None] * K + col0 + tl.arange(0, BLOCK_K)[None, :], out.to(tl.bfloat16), mask=live)
+    packed = tl.load(data_ptr + row * (K // 2) + col0 // 2 + tl.arange(0, BLOCK_K // 2)).to(tl.int32)
+    elements = tl.reshape(tl.join(_e2m1(packed & 0x0F), _e2m1(packed >> 4)), [BLOCK_K // 16, 16])
+    scales = tl.load(scales_ptr + row * (K // 16) + col0 // 16 + tl.arange(0, BLOCK_K // 16)).to(tl.float32)
+    scales = mul_rn(scales, tl.load(global_ptr + row // rows_per_expert))
+    out = tl.reshape(mul_rn(elements, scales[:, None]), [BLOCK_K])
+    tl.store(out_ptr + row * K + col0 + tl.arange(0, BLOCK_K), out.to(tl.bfloat16))
 
 
 # A one-expert slice's scales start at a multiple of 8 bytes, off 16-byte alignment at an odd row count.
-@triton.jit(do_not_specialize=["total_rows"], do_not_specialize_on_alignment=["scales_ptr"])
-def _mxfp8_bank_kernel(
-    data_ptr, scales_ptr, out_ptr, total_rows, K: tl.constexpr, BLOCK_K: tl.constexpr, ROWS: tl.constexpr
-):
-    """Rows ``[row0, row0 + ROWS)`` of ``[E * N, K]``: e4m3 elements times an e8m0 power-of-two scale per 32, NaN for
-    code 255."""
-    rows = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS).to(tl.int64)
+@triton.jit(do_not_specialize_on_alignment=["scales_ptr"])
+def _mxfp8_bank_kernel(data_ptr, scales_ptr, out_ptr, K: tl.constexpr, BLOCK_K: tl.constexpr):
+    """Row ``row`` of ``[E * N, K]``: e4m3 elements times an e8m0 power-of-two scale per 32, NaN for code 255."""
+    row = tl.program_id(0).to(tl.int64)
     col0 = tl.program_id(1) * BLOCK_K
-    live = rows[:, None] < total_rows
-    elements = tl.load(data_ptr + rows[:, None] * K + col0 + tl.arange(0, BLOCK_K)[None, :], mask=live).to(tl.float32)
-    codes = tl.load(
-        scales_ptr + rows[:, None] * (K // 32) + col0 // 32 + tl.arange(0, BLOCK_K // 32)[None, :], mask=live
-    ).to(tl.int32)
+    elements = tl.load(data_ptr + row * K + col0 + tl.arange(0, BLOCK_K)).to(tl.float32)
+    codes = tl.load(scales_ptr + row * (K // 32) + col0 // 32 + tl.arange(0, BLOCK_K // 32)).to(tl.int32)
     scales = tl.where(codes == _E8M0_NAN, float("nan"), pow2(codes - _E8M0_BIAS))
-    out = tl.reshape(mul_rn(tl.reshape(elements, [ROWS, BLOCK_K // 32, 32]), scales[:, :, None]), [ROWS, BLOCK_K])
-    tl.store(out_ptr + rows[:, None] * K + col0 + tl.arange(0, BLOCK_K)[None, :], out.to(tl.bfloat16), mask=live)
+    out = tl.reshape(mul_rn(tl.reshape(elements, [BLOCK_K // 32, 32]), scales[:, None]), [BLOCK_K])
+    tl.store(out_ptr + row * K + col0 + tl.arange(0, BLOCK_K), out.to(tl.bfloat16))
 
 
 def supports_fused_dequant(data: torch.Tensor, in_features: int) -> bool:
     """Whether :func:`dequantize_bank_triton` takes a bank of packed ``data`` and ``in_features`` (``K``) columns:
-    on CUDA, at ``K`` a multiple of :data:`FUSED_DEQUANT_MIN_BLOCK`."""
-    return data.is_cuda and in_features % FUSED_DEQUANT_MIN_BLOCK == 0
-
-
-def fused_dequant_block(in_features: int) -> int:
-    """A program's columns at ``K``: the widest tile dividing it."""
-    return next(width for width in _BLOCK_WIDTHS if in_features % width == 0)
+    on CUDA, at ``K`` a multiple of :data:`FUSED_DEQUANT_BLOCK`."""
+    return data.is_cuda and in_features % FUSED_DEQUANT_BLOCK == 0
 
 
 def dequantize_bank_triton(
@@ -108,13 +74,11 @@ def dequantize_bank_triton(
     in_features = data.shape[2] * (2 if quant_format == "nvfp4" else 1)
     if not supports_fused_dequant(data, in_features):
         raise ValueError(
-            f"the fused dequant takes a CUDA bank at K a multiple of {FUSED_DEQUANT_MIN_BLOCK}, got K={in_features} on "
+            f"the fused dequant takes a CUDA bank at K a multiple of {FUSED_DEQUANT_BLOCK}, got K={in_features} on "
             f"{data.device}"
         )
     out = torch.empty((num_experts, rows_per_expert, in_features), dtype=torch.bfloat16, device=data.device)
-    total_rows = num_experts * rows_per_expert
-    block = fused_dequant_block(in_features)
-    grid = (triton.cdiv(total_rows, _ROWS), in_features // block)
+    grid = (num_experts * rows_per_expert, in_features // FUSED_DEQUANT_BLOCK)
     if quant_format == "nvfp4":
         _nvfp4_bank_kernel[grid](
             data.contiguous(),
@@ -122,21 +86,11 @@ def dequantize_bank_triton(
             global_scale.float().contiguous(),
             out,
             rows_per_expert,
-            total_rows,
             K=in_features,
-            BLOCK_K=block,
-            ROWS=_ROWS,
-            num_warps=_WARPS,
+            BLOCK_K=FUSED_DEQUANT_BLOCK,
         )
     else:
         _mxfp8_bank_kernel[grid](
-            data.contiguous(),
-            scales.contiguous(),
-            out,
-            total_rows,
-            K=in_features,
-            BLOCK_K=block,
-            ROWS=_ROWS,
-            num_warps=_WARPS,
+            data.contiguous(), scales.contiguous(), out, K=in_features, BLOCK_K=FUSED_DEQUANT_BLOCK
         )
     return out

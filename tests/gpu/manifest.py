@@ -1097,16 +1097,7 @@ MANIFEST: dict[str, TestSpec] = {
     "parallelism/ep/test_lazy_load_inkling2_frozen.py": TestSpec(
         nproc=2,
         markers=("gpu", "full", "2gpu", "ep", "lora", "moe", "inkling2"),
-        args_matrix=(
-            "--family inkling2",
-            "--family inkling2_loop",
-            # One GPU at EP 1: Inkling-2-Mini's one-card recipe over the packed release.
-            Row(
-                "--family inkling2_loop --world-size 1",
-                nproc=1,
-                markers=("gpu", "full", "1gpu", "lora", "moe", "inkling2"),
-            ),
-        ),
+        args_matrix=("--family inkling2", "--family inkling2_loop"),
         timeout=900,
     ),
     # A family joins this matrix when transformers' conversion is its own to replay: ``hub_conversion_keys``, or
@@ -2083,18 +2074,7 @@ MANIFEST: dict[str, TestSpec] = {
         nproc=2, markers=("gpu", "full", "2gpu", "lora", "ep", "moe", "gptoss"), timeout=1800
     ),
     "trainers/lora/test_lora_frozen_banks_resume.py": TestSpec(
-        nproc=2,
-        markers=("gpu", "core", "2gpu", "lora", "ep", "moe", "inkling2"),
-        args_matrix=(
-            "",
-            # Inkling-2-Mini's one-card recipe: EP 1, every expert's bank on the one GPU.
-            Row(
-                "--family inkling2_loop --ep-size 1",
-                nproc=1,
-                markers=("gpu", "core", "1gpu", "lora", "moe", "inkling2"),
-            ),
-        ),
-        timeout=900,
+        nproc=2, markers=("gpu", "core", "2gpu", "lora", "ep", "moe", "inkling2"), timeout=900
     ),
     "trainers/lora/test_lora_ep1_fsdp_experts_resume.py": TestSpec(
         nproc=2, markers=("gpu", "core", "2gpu", "lora", "ep", "moe", "gptoss"), timeout=1800

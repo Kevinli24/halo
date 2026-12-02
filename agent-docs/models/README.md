@@ -74,9 +74,9 @@ LoRA ran on release checkpoints for GPT-OSS 20B, Qwen3-30B, Qwen3-0.6B, Qwen3.6-
 
 ¹⁶ [Dense hybrid SFT](../parallelism/context-parallelism.md#dense-hybrid-sft) restrictions apply.
 
-¹⁷ The release ships its routed experts only as NVFP4/MXFP8, so it trains as LoRA (attention, alone or beside the experts) over frozen quantized experts at any `expert_parallel_size` ([Inkling 2](inkling2.md#frozen-quantized-experts)), where ETP is refused; full fine-tuning and ETP run on tiny bf16 models only.
+¹⁷ The release ships its routed experts only as NVFP4/MXFP8, so it trains as LoRA (attention, alone or beside the experts) over frozen quantized experts at `expert_parallel_size` ≥ 2 ([Inkling 2](inkling2.md#frozen-quantized-experts)), where ETP is refused; full fine-tuning and ETP run on tiny bf16 models only.
 
-¹⁸ `from_pretrained` dequantizes the release's experts to bf16, so LoRA trains at EP1 on one card ([One card](inkling2.md#inkling-2-mini)); over frozen quantized experts, as Inkling-2-Small does, it trains at any `expert_parallel_size`, EP1 on one card included, at 18.2 GiB of weights against 49.2 GiB. ETP runs on tiny bf16 models only.
+¹⁸ `from_pretrained` dequantizes the release's experts to bf16, so LoRA trains at EP1 on one card ([One card](inkling2.md#inkling-2-mini)), and over frozen quantized experts at `expert_parallel_size` ≥ 2 as Inkling-2-Small does. ETP runs on tiny bf16 models only.
 
 ¹⁹ From the text config's `base_model_tp_plan`. TP has not run on a Ministral 3 release; its recipes train under FSDP2.
 
