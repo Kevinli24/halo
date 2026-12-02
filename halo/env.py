@@ -118,6 +118,15 @@ def nccl_timeout() -> timedelta:
     return timedelta(minutes=env_positive_int("DIST_NCCL_TIMEOUT_MINUTES", DEFAULT_NCCL_TIMEOUT_MINUTES))
 
 
+def gradient_checkpointing_plan_env() -> str | None:
+    """``auto`` turns ``gradient_checkpointing_plan`` on for a run whose config leaves it off, such as a reference
+    row, whose config no change may edit. Any other value but ``off`` is refused."""
+    plan = env_str("HALO_GRADIENT_CHECKPOINTING_PLAN")
+    if plan not in (None, "off", "auto"):
+        raise ValueError(f"HALO_GRADIENT_CHECKPOINTING_PLAN is {plan!r}: set it to 'auto' or 'off'.")
+    return plan
+
+
 def weight_sync_gather_ahead() -> int:
     """EP layers whose expert gather the RL weight sync issues ahead of the one being forwarded; ``0`` is in turn."""
     return env_non_negative_int("HALO_WEIGHT_SYNC_GATHER_AHEAD", 1)

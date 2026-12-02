@@ -17,7 +17,7 @@ from halo.config_validation import (
     require_int,
 )
 from halo.configs.parser import is_null_string
-from halo.env import torch_trace_dir
+from halo.env import gradient_checkpointing_plan_env, torch_trace_dir
 from halo.model_loading.tokenizer_backend import TokenizerBackend
 from halo.models.moe.balancing import BalancingMode
 
@@ -282,7 +282,9 @@ class CommonScriptArguments(TorchProfilerArguments, CheckpointArguments, ModelLo
             "help": "auto: measure one fully checkpointed step, then checkpoint only every k-th text decoder layer "
             "(or none) while the predicted peak fits the device memory budget, one plan for every rank; a "
             "relaunch into the same output_dir after an unfinished run checkpoints at least one step more. Packed "
-            "SFT rows only; refused under PP, torch_compile, auto_find_batch_size, RL rollouts, multimodal rows, "
+            "SFT rows, or unpacked ones when the measured step holds per_device_train_batch_size rows of "
+            "max_length tokens; HALO_GRADIENT_CHECKPOINTING_PLAN=auto turns it on where the config leaves it "
+            "off; refused under PP, torch_compile, auto_find_batch_size, RL rollouts, multimodal rows, "
             "activation offload, an explicit every_n_layers, model-level checkpointing or gradient_checkpointing "
             "off. "
             "See agent-docs/training-methods/callbacks.md#gradientcheckpointingplancallback."
@@ -374,6 +376,8 @@ class CommonScriptArguments(TorchProfilerArguments, CheckpointArguments, ModelLo
     def __post_init__(self):
         if self.project_name == _DEFAULT_PROJECT:
             self.project_name = self.PROJECT_NAME
+        if self.gradient_checkpointing_plan == "off" and gradient_checkpointing_plan_env() == "auto":
+            self.gradient_checkpointing_plan = "auto"
         super().__post_init__()
 
     def _validate_fields(self) -> None:

@@ -59,6 +59,9 @@ class PlanContext:
     packed_rows: bool
     multimodal_rows: bool
     ep_group_size: int
+    # ``(rows, tokens)`` of the largest micro-batch unpacked rows can form, or None where none is known: the plan
+    # then relaxes only from a measured step of that shape, which no later step exceeds.
+    full_step_shape: tuple[int, int] | None = None
     fingerprint: dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -102,10 +105,11 @@ def refusal_reasons(ctx: PlanContext) -> list[str]:
         reasons.append(
             "auto_find_batch_size answers an OOM by halving the batch mid-run, under a plan measured for the full one"
         )
-    if not ctx.packed_rows:
+    if not ctx.packed_rows and ctx.full_step_shape is None:
         reasons.append(
             "the collator does not pack the rows, so micro-batches vary in token count and the measured step need "
-            "not be the largest (SFT packs them under packing: true or from a corpus pre-processed packed)"
+            "not be the largest (SFT packs them under packing: true or from a corpus pre-processed packed, and "
+            "plans unpacked rows from a measured step of per_device_train_batch_size rows of max_length tokens)"
         )
     if ctx.multimodal_rows:
         reasons.append("multimodal rows: vision activations do not scale with the measured text shape")

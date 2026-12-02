@@ -735,6 +735,10 @@ def test_run_context_refuses_what_the_config_and_trainer_rule_out(tmp_path):
     # A looped decoder plans too, each layer at its calls per forward.
     looped = build(sft(packing=True), model=tiny_family_model(TINY_MOE_FAMILIES["inkling2_loop_text"]))
     assert refusal_reasons(looped) == [] and looped.layer_calls == LOOP_CALLS and looped.num_layers == LAYERS
+    # Unpacked rows of a known max_length plan from a full measured step, and carry its shape.
+    unpacked = build(sft(packing=False), packed_rows=False)
+    assert refusal_reasons(unpacked) == []
+    assert unpacked.full_step_shape == (sft().per_device_train_batch_size, SEQ) and clean.full_step_shape is None
     # The rows the collator builds decide: here a corpus pre-processed packed under packing: false.
     assert refusal_reasons(build(sft(packing=False))) == []
     fingerprint = build_plan_fingerprint(
@@ -744,7 +748,7 @@ def test_run_context_refuses_what_the_config_and_trainer_rule_out(tmp_path):
     assert fingerprint["model_type"] == "qwen3_moe" and fingerprint["total_device_bytes"] == 2**30
     refused = {
         # packing: true over a corpus pre-processed unpacked trains padded rows of varying length.
-        "does not pack": build(sft(packing=True), packed_rows=False),
+        "does not pack": build(sft(packing=True, max_length=None), packed_rows=False),
         "generation": build(sft(packing=True), trainer_cls=_RolloutTrainer),
         "explicit": build(sft(packing=True, gradient_checkpointing_kwargs={"every_n_layers": 2})),
         "offload": build(sft(packing=True, gradient_checkpointing_kwargs={"offload": True})),
@@ -841,6 +845,17 @@ def test_the_callback_plans_a_looped_decoder_from_its_passes(tmp_path):
     assert trace[1][0] < trace[2][0] <= predict_peak(reading, LOOP_CALLS, 2) <= target
 
 
+@pytest.mark.parametrize(("rows", "tokens", "expected"), [(1, SEQ, CHECKPOINTING_OFF), (1, 2 * SEQ, 1), (2, SEQ, 1)])
+def test_unpacked_rows_relax_only_from_a_measured_step_of_their_largest_micro_batch(tmp_path, rows, tokens, expected):
+    """A measured step short of ``per_device_train_batch_size`` rows of ``max_length`` tokens can be exceeded later."""
+    tracker = _LiveBytes()
+    context = dataclasses.replace(_CLEAN, packed_rows=False, full_step_shape=(rows, tokens))
+    callback = GradientCheckpointingPlanCallback(context, total_device_bytes=2**40, reader=_reader(tracker))
+    _, flags = _drive(callback, "dense", tracker, str(tmp_path), 3)
+    assert callback.plan.every_n_layers == expected
+    assert flags == [expected != CHECKPOINTING_OFF] * LAYERS
+
+
 def test_a_layer_run_more_often_than_its_config_declares_is_refused_at_the_measured_step(tmp_path):
     """Priced at one call, a looped layer's three passes would be read at a third of what they hold."""
     tracker = _LiveBytes()
@@ -891,7 +906,11 @@ def test_cuda_non_torch_bytes_are_the_device_bytes_the_allocator_does_not_reserv
 def _builder_worker(rank: int, out_dir: str, case: str):
     torch.set_num_threads(1)
     model = _enabled("dense")
-    config = SFTConfig(output_dir=out_dir, bf16=False, use_cpu=True, gradient_checkpointing=True, max_length=SEQ)
+    # Unpacked rows with no max_length have no largest micro-batch to measure.
+    max_length = None if case == "unpacked" else SEQ
+    config = SFTConfig(
+        output_dir=out_dir, bf16=False, use_cpu=True, gradient_checkpointing=True, max_length=max_length
+    )
     # One GPU model reporting two totals (ECC mode), or two GPU models.
     total = 2**34 - (2**30 if case == "mixed_memory" and rank == 1 else 0)
     gpu_model = "H100" if case == "mixed_model" and rank == 1 else "B300"

@@ -90,6 +90,19 @@ def test_the_weight_sync_gather_order_is_compared_across_ranks(value, expected):
     assert settings["HALO_WEIGHT_SYNC_GATHER_AHEAD"] == expected
 
 
+@pytest.mark.parametrize(("value", "expected"), [(None, None), ("auto", "auto"), ("off", "off")])
+def test_the_checkpointing_plan_switch_is_compared_across_ranks(value, expected):
+    """A rank planning alone would checkpoint other layers than its peers."""
+    env = {} if value is None else {"HALO_GRADIENT_CHECKPOINTING_PLAN": value}
+    with patch.dict(os.environ, env):
+        assert rank_uniform_env.rank_uniform_settings()["HALO_GRADIENT_CHECKPOINTING_PLAN"] == expected
+    with (
+        patch.dict(os.environ, {"HALO_GRADIENT_CHECKPOINTING_PLAN": "on"}),
+        pytest.raises(ValueError, match="'auto' or 'off'"),
+    ):
+        rank_uniform_env.rank_uniform_settings()
+
+
 def test_ranks_holding_different_parity_probe_modes_are_refused(monkeypatch):
     """The probe forward is collective: 'off' on one rank and 'warn' on another must be named, not passed."""
     per_rank = []

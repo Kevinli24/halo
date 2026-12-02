@@ -100,6 +100,7 @@ class StepMemoryProbe:
         self._forward_calls: dict[object, int] = {}
         self._recomputed_calls: dict[object, int] = {}
         self._layer_input = 0
+        self._input_shapes: set[tuple[int, ...]] = set()
         self._in_backward_recompute = False
         self._checkpoint_funcs = {layer: layer._gradient_checkpointing_func for layer in plan_layers(model)}
         for layer, checkpoint in self._checkpoint_funcs.items():
@@ -111,6 +112,10 @@ class StepMemoryProbe:
     def mark_backward_end(self) -> None:
         """Take the peak of the step's forwards and backwards, before the optimizer step allocates its own."""
         self._backward_peak = self._reader.peak()
+
+    def ran_only(self, shape: tuple[int, int]) -> bool:
+        """Whether every micro-batch of the step entered the plan layers as ``shape`` rows by tokens."""
+        return self._input_shapes == {tuple(shape)}
 
     def close(self) -> StepMemory | None:
         """Restore the checkpoint functions; the step's reading, or None when no layer recomputed (nothing
@@ -150,6 +155,7 @@ class StepMemoryProbe:
             self._forward_calls[layer] = self._forward_calls.get(layer, 0) + 1
             if args and isinstance(args[0], torch.Tensor):
                 self._layer_input = args[0].untyped_storage().nbytes()
+                self._input_shapes.add(tuple(args[0].shape[:2]))
             return function(*args, **kwargs)
         if not self._in_backward_recompute:
             self._head_phase_peak = max(self._head_phase_peak, self._reader.peak())
@@ -253,8 +259,10 @@ def build_plan_context(
     packed_rows: bool,
     multimodal_rows: bool,
 ) -> PlanContext:
-    """The refusal facts of this run, ``packed_rows`` and ``multimodal_rows`` as its collator builds them."""
+    """The refusal facts of this run, ``packed_rows`` and ``multimodal_rows`` as its collator builds them. Unpacked
+    rows of a trainer with a ``max_length`` carry the shape of their largest micro-batch instead."""
     gc_kwargs = training_config.gradient_checkpointing_kwargs or {}
+    max_length = getattr(training_config, "max_length", None)
     return PlanContext(
         layer_calls=plan_layer_calls(model),
         gradient_checkpointing=bool(training_config.gradient_checkpointing),
@@ -267,6 +275,9 @@ def build_plan_context(
         packed_rows=packed_rows,
         multimodal_rows=multimodal_rows,
         ep_group_size=parallelism_config.ep_group_size,
+        full_step_shape=(
+            None if packed_rows or not max_length else (training_config.per_device_train_batch_size, max_length)
+        ),
     )
 
 
@@ -331,12 +342,23 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
     def on_step_end(self, args, state, control, model=None, **kwargs):
         if self._probe is None:
             return
-        reading, self._probe = self._probe.close(), None
+        probe, self._probe = self._probe, None
+        reading = probe.close()
         # Joined before the reduce: a rank raising alone would strand its peers in it.
         reject_across_ranks(self._unusable_reading(reading), "The checkpointing plan's measurement")
         world = step_memory_across_ranks(reading)
         budget = plan_budget_bytes(world, self.total_device_bytes, self.context.ep_group_size)
-        every_n, predicted = resolve_policy(world, self.context.layer_calls, budget, self.floor_index)
+        # COLLECTIVE: unpacked rows relax only when every rank measured its largest micro-batch.
+        shape = self.context.full_step_shape
+        if shape is None or rank_min([int(probe.ran_only(shape))])[0]:
+            every_n, predicted = resolve_policy(world, self.context.layer_calls, budget, self.floor_index)
+        else:
+            every_n, predicted = 1, world.peak
+            if is_global_main_process():
+                logger.warning(
+                    f"Checkpointing plan: step {state.global_step} did not train {shape[0]} rows of {shape[1]} tokens "
+                    "in every micro-batch, so a later step can be larger and every layer stays checkpointed."
+                )
         self.plan = GradientCheckpointingPlan(every_n_layers=every_n, fingerprint=self.context.fingerprint)
         agree_plan(self.plan)
         apply_checkpointing_policy(model, every_n)
