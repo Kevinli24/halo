@@ -33,6 +33,10 @@ _DEFAULT = {
 }
 
 
+# Queries per program of the kernel that reads ``rowsum(dO * O)``.
+_DELTA_ROWS = 64
+
+
 @functools.cache
 def _launches(device_index: int) -> dict[str, dict]:
     return _HOPPER if torch.cuda.get_device_capability(device_index) == (9, 0) else _DEFAULT
@@ -54,10 +58,10 @@ def _scores(q, k, rel_rows, stride_re, offs_m, offs_n, first_q, valid_n, L, E, q
 
 @triton.jit
 def _fwd(
-    Q, K, V, REL, FIRST, VALID, OUT, LSE,
-    sqb, sqh, sqm, skb, skh, skn, svb, svh, svn, srb, srh, srm, sre, sob, soh, som, sfb, svalb,
+    Q, K, V, REL, FIRST, VALID, OUT, LSE, SINK,
+    sqb, sqh, sqm, skb, skh, skn, svb, svh, svn, srb, srh, srm, sre, sob, soh, som, sfb, svalb, ssb, ssh, ssm,
     H, KVH, L, E, qk_scale,
-    D: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr,
+    D: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, HAS_SINK: tl.constexpr,
 ):  # fmt: skip
     start_m = tl.program_id(0)
     bh = tl.program_id(1)
@@ -96,12 +100,52 @@ def _fwd(
         l_i = l_i * alpha + tl.sum(p, 1)
         acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
         m_i = m_new
-    reached = l_i > 0
-    l_safe = tl.where(reached, l_i, 1.0)
-    lse = tl.where(reached, (m_i + tl.log2(l_safe)) / 1.4426950408889634, float("-inf"))
-    out = (acc / l_safe[:, None]).to(OUT.dtype.element_ty)
+    if HAS_SINK:
+        # The sink is one more logit with a zero value: it joins the normalizer and the logsumexp, so the output is
+        # already scaled by the keys' share and the backward kernels read the probabilities they need.
+        sink = tl.load(SINK + b * ssb + h * ssh + offs_m * ssm, mask=row_live, other=0.0).to(tl.float32)
+        sink = sink * 1.4426950408889634
+        m_all = tl.maximum(m_i, sink)
+        keys = tl.exp2(m_i - m_all)
+        l_all = l_i * keys + tl.exp2(sink - m_all)
+        lse = (m_all + tl.log2(l_all)) / 1.4426950408889634
+        out = (acc * (keys / l_all)[:, None]).to(OUT.dtype.element_ty)
+    else:
+        reached = l_i > 0
+        l_safe = tl.where(reached, l_i, 1.0)
+        lse = tl.where(reached, (m_i + tl.log2(l_safe)) / 1.4426950408889634, float("-inf"))
+        out = (acc / l_safe[:, None]).to(OUT.dtype.element_ty)
     tl.store(OUT + b * sob + h * soh + offs_m[:, None] * som + offs_d[None, :], out, mask=row_live[:, None])
     tl.store(LSE + bh * L + offs_m, lse, mask=row_live)
+
+
+@triton.jit
+def _delta(
+    DO, OUT, LSE, DLSE, SINK, DELTA, DSINK,
+    sdob, sdoh, sdom, sob, soh, som, ssb, ssh, ssm, sdsb, sdsh, sdsm,
+    H, L,
+    D: tl.constexpr, BM: tl.constexpr, HAS_DLSE: tl.constexpr, HAS_SINK: tl.constexpr,
+):  # fmt: skip
+    """The softmax backward's ``rowsum(dO * O)`` per query, less the gradient reaching the logsumexp, read off the
+    output and its gradient where they lie. With sinks it also writes their gradient, ``-p_sink * delta``."""
+    start_m = tl.program_id(0)
+    bh = tl.program_id(1)
+    b, h = bh // H, bh % H
+    offs_m = start_m * BM + tl.arange(0, BM)
+    offs_d = tl.arange(0, D)
+    row_live = offs_m < L
+    rows = offs_m[:, None]
+    do = tl.load(DO + b * sdob + h * sdoh + rows * sdom + offs_d[None, :], mask=row_live[:, None], other=0.0)
+    o = tl.load(OUT + b * sob + h * soh + rows * som + offs_d[None, :], mask=row_live[:, None], other=0.0)
+    delta = tl.sum(do.to(tl.float32) * o.to(tl.float32), 1)
+    if HAS_DLSE:
+        delta -= tl.load(DLSE + bh * L + offs_m, mask=row_live, other=0.0)
+    tl.store(DELTA + bh * L + offs_m, delta, mask=row_live)
+    if HAS_SINK:
+        sink = tl.load(SINK + b * ssb + h * ssh + offs_m * ssm, mask=row_live, other=0.0).to(tl.float32)
+        lse = tl.load(LSE + bh * L + offs_m, mask=row_live, other=0.0)
+        dsink = -tl.exp(sink - lse) * delta
+        tl.store(DSINK + b * sdsb + h * sdsh + offs_m * sdsm, dsink.to(DSINK.dtype.element_ty), mask=row_live)
 
 
 @triton.jit
@@ -216,21 +260,26 @@ def _last_dim_dense(tensor: torch.Tensor) -> torch.Tensor:
 
 class _RelativeAttention(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, q, k, v, rel, first, valid, scale):
+    def forward(ctx, q, k, v, rel, first, valid, scale, sinks):
         B, H, L, D = q.shape
         KVH, E = k.shape[1], rel.shape[-1]
         q, k, v, rel = (_last_dim_dense(t) for t in (q, k, v, rel))
         launch = _launches(q.device.index)["fwd"]
-        o = torch.empty_like(q, memory_format=torch.contiguous_format)
+        # Laid out ``[B, L, H, D]``, the order the attention's caller reads it in, so its transpose copies nothing.
+        o = torch.empty((B, L, H, D), device=q.device, dtype=q.dtype).transpose(1, 2)
         lse = torch.empty((B, H, L), device=q.device, dtype=torch.float32)
+        sink = q if sinks is None else sinks
         _fwd[(triton.cdiv(L, launch["BM"]), B * H)](
-            q, k, v, rel, first, valid, o, lse,
+            q, k, v, rel, first, valid, o, lse, sink,
             *_strides(q, (0, 1, 2)), *_strides(k, (0, 1, 2)), *_strides(v, (0, 1, 2)), *_strides(rel, (0, 1, 2, 3)),
-            *_strides(o, (0, 1, 2)), first.stride(0), valid.stride(0),
-            H, KVH, L, E, scale * _LOG2E, D=D, **launch,
+            *_strides(o, (0, 1, 2)), first.stride(0), valid.stride(0), *_strides(sink, (0, 1, 2)),
+            H, KVH, L, E, scale * _LOG2E, D=D, **launch, HAS_SINK=sinks is not None,
         )  # fmt: skip
-        ctx.save_for_backward(q, k, v, rel, first, valid, o, lse)
+        ctx.save_for_backward(q, k, v, rel, first, valid, o, lse, sinks)
         ctx.scale = scale
+        if sinks is not None:
+            # The sinks' gradient comes from the output's alone: the logsumexp that holds them is not a second path.
+            ctx.mark_non_differentiable(lse)
         return o, lse
 
     @staticmethod
@@ -238,22 +287,26 @@ class _RelativeAttention(torch.autograd.Function):
         """Two kernels: one per key block for the key and value gradients, looping over its group's query heads, and
         one per query block for the query gradient, which also stores the compact ``[.., q_len, extent]`` bias
         gradient, each (query, distance) entry once, with no atomics. A block loop stops at the query block's first
-        reachable key, so a sliding-window layer reads its window alone."""
-        q, k, v, rel, first, valid, o, lse = ctx.saved_tensors
+        reachable key, so a sliding-window layer reads its window alone. Each gradient is written in its input's
+        memory layout, so the transposes around the call copy nothing on the way back."""
+        q, k, v, rel, first, valid, o, lse, sinks = ctx.saved_tensors
         B, H, L, D = q.shape
         KVH, E = k.shape[1], rel.shape[-1]
         launches = _launches(q.device.index)
-        do = do.contiguous()
-        # The softmax's backward ``rowsum(dO * O)``, less the gradient reaching the logsumexp (the sinks').
-        delta = (do.float() * o.float()).sum(-1)
-        if dlse is not None:
-            delta = delta - dlse.float()
-        delta = delta.contiguous()
-        dq = torch.empty_like(q, memory_format=torch.contiguous_format)
-        dk = torch.empty_like(k, memory_format=torch.contiguous_format)
-        dv = torch.empty_like(v, memory_format=torch.contiguous_format)
+        do = _last_dim_dense(do)
+        delta = torch.empty((B, H, L), device=q.device, dtype=torch.float32)
+        dlse = None if dlse is None or sinks is not None else dlse.float().contiguous()
+        sink = q if sinks is None else sinks
+        dsink = None if sinks is None else torch.empty_like(sinks)
+        _delta[(triton.cdiv(L, _DELTA_ROWS), B * H)](
+            do, o, lse, delta if dlse is None else dlse, sink, delta, delta if dsink is None else dsink,
+            *_strides(do, (0, 1, 2)), *_strides(o, (0, 1, 2)), *_strides(sink, (0, 1, 2)),
+            *_strides(q if dsink is None else dsink, (0, 1, 2)),
+            H, L, D=D, BM=_DELTA_ROWS, HAS_DLSE=dlse is not None, HAS_SINK=sinks is not None,
+        )  # fmt: skip
+        dq, dk, dv = torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
         # Entries past a query's first key, or at padded keys, get no store.
-        drel = torch.zeros(rel.shape, device=rel.device, dtype=rel.dtype)
+        drel = torch.zeros_like(rel)
         qk_scale = ctx.scale * _LOG2E
         bn = launches["dkdv"]["BN"]
         block_last = (torch.arange(triton.cdiv(L, bn), device=q.device) * bn + bn - 1).clamp(max=L - 1)
@@ -273,7 +326,7 @@ class _RelativeAttention(torch.autograd.Function):
             *_strides(dq, (0, 1, 2)), *_strides(drel, (0, 1, 2, 3)),
             H, KVH, L, E, qk_scale, ctx.scale, D=D, **launches["dq"],
         )  # fmt: skip
-        return dq, dk, dv, drel, None, None, None
+        return dq, dk, dv, drel, None, None, None, dsink
 
 
 def relative_attention(
@@ -284,11 +337,15 @@ def relative_attention(
     first: torch.Tensor,
     valid: torch.Tensor,
     scale: float,
+    sinks: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """``query`` ``[B, H, L, D]``, ``key``/``value`` ``[B, KVH, L, D]``, ``relative`` the ``[B, H, L, extent]``
     logits (any strides), ``first`` and ``valid`` contiguous int32 ``[B, L]``: each query's first reachable key,
-    nondecreasing along a row, and 1 at the keys a query may read. Returns the output ``[B, H, L, D]`` and the
-    natural-log ``logsumexp`` ``[B, H, L]`` in fp32, ``-inf`` at a query with no key in reach (whose output is 0)."""
+    nondecreasing along a row, and 1 at the keys a query may read. Returns the output ``[B, H, L, D]``, laid out
+    ``[B, L, H, D]`` in memory, and the natural-log ``logsumexp`` ``[B, H, L]`` in fp32, ``-inf`` at a query with no
+    key in reach (whose output is 0). ``sinks`` (``[B, H, L]``, any strides) adds each query one logit with a zero
+    value: the output is then the keys' share of the attention, and the logsumexp, which covers the sink, carries no
+    gradient."""
     if query.shape[-1] not in RELATIVE_ATTENTION_HEAD_DIMS:
         raise ValueError(
             f"relative_attention takes head widths {RELATIVE_ATTENTION_HEAD_DIMS}, got {query.shape[-1]}."
@@ -299,4 +356,4 @@ def relative_attention(
         or not (first.is_contiguous() and valid.is_contiguous())
     ):
         raise ValueError("relative_attention takes contiguous int32 first and valid bounds.")
-    return _RelativeAttention.apply(query, key, value, relative, first, valid, scale)
+    return _RelativeAttention.apply(query, key, value, relative, first, valid, scale, sinks)

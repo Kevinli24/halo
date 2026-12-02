@@ -243,8 +243,9 @@ def inkling2_relative_flex_attention(
     if _runs_fused(query, key, value):
         first, valid = _key_bounds(position_ids, attention_mask, sliding_window, batch, length)
         with torch.autocast(query.device.type, enabled=False):
-            out, lse = relative_attention(query, key, value, position_bias, first, valid, scaling)
-        return _apply_sinks(out, lse, sinks), None
+            # The kernel takes the sinks as a logit of its own and lays the output out [B, Q, H, D].
+            out, _ = relative_attention(query, key, value, position_bias, first, valid, scaling, sinks.squeeze(-1))
+        return out.transpose(1, 2).contiguous(), None
     block_masks = _row_block_masks(position_ids, attention_mask, sliding_window, batch, length)
     padding = max(_MIN_ROW_LENGTH - length, 0)
     if padding:
