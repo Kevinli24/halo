@@ -125,11 +125,17 @@ def reject_unplannable_run(ctx: PlanContext) -> None:
         )
 
 
+def checkpoints_layer(index: int, every_n_layers: int) -> bool:
+    """transformers' ``index % k == 0`` rule for a positive policy. A negative one is its complement, every layer but
+    those of ``index % -k == 0``, which fills the steps between every second layer and every layer; 0 is off."""
+    if every_n_layers > 0:
+        return index % every_n_layers == 0
+    return every_n_layers < 0 and index % -every_n_layers != 0
+
+
 def checkpointed_layer_count(num_layers: int, every_n_layers: int) -> int:
-    """Under transformers' ``index % k == 0`` rule; 0 for off."""
-    if every_n_layers == CHECKPOINTING_OFF:
-        return 0
-    return -(-num_layers // every_n_layers)
+    """The layers a policy checkpoints (:func:`checkpoints_layer`); 0 for off."""
+    return sum(checkpoints_layer(index, every_n_layers) for index in range(num_layers))
 
 
 def unchecked_bytes(step: StepMemory, layer_calls: tuple[int, ...], every_n_layers: int) -> int:
@@ -141,9 +147,7 @@ def unchecked_bytes(step: StepMemory, layer_calls: tuple[int, ...], every_n_laye
         for index in range(max(layer_calls, default=0))
     ]
     return sum(
-        sum(held[:calls])
-        for index, calls in enumerate(layer_calls)
-        if every_n_layers == CHECKPOINTING_OFF or index % every_n_layers != 0
+        sum(held[:calls]) for index, calls in enumerate(layer_calls) if not checkpoints_layer(index, every_n_layers)
     )
 
 
@@ -159,12 +163,13 @@ def predict_peak(step: StepMemory, layer_calls: tuple[int, ...], every_n_layers:
 
 
 def candidate_policies(num_layers: int) -> list[int]:
-    """From least to most recompute. Every step checkpoints more layers than the last, so a restart whose floor rises
-    one step (:func:`recompute_floor_index`) always moves activations into recompute."""
+    """From least to most recompute: off, every 8th, 4th, 3rd and 2nd layer, then every layer but each 3rd, 4th and
+    8th (the negative policies), then every layer. Every step checkpoints more layers than the last, so a restart
+    whose floor rises one step (:func:`recompute_floor_index`) always moves activations into recompute."""
     policies, checkpointed = [CHECKPOINTING_OFF], 0
-    for k in (8, 4, 3, 2):
+    for k in (8, 4, 3, 2, -3, -4, -8):
         count = checkpointed_layer_count(num_layers, k)
-        if k <= num_layers and count > checkpointed:
+        if abs(k) <= num_layers and checkpointed < count < num_layers:
             policies.append(k)
             checkpointed = count
     return [*policies, 1]
@@ -245,5 +250,5 @@ def apply_checkpointing_policy(model: torch.nn.Module, every_n_layers: int) -> i
             f"{type(model).__name__} has no text decoder GradientCheckpointingLayer to set a policy on."
         )
     for index, layer in enumerate(layers):
-        layer.gradient_checkpointing = every_n_layers != CHECKPOINTING_OFF and index % every_n_layers == 0
+        layer.gradient_checkpointing = checkpoints_layer(index, every_n_layers)
     return sum(layer.gradient_checkpointing for layer in layers)

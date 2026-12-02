@@ -248,7 +248,7 @@ def test_one_checkpointed_step_predicts_every_relaxed_policy_and_numerics_do_not
     assert reading.pass_recompute_bytes == (reading.layer_recompute_bytes,)
     # The measuring step's early-stop-off recompute moves no peak.
     assert _train_step(model, optimizer, tracker) == reading.peak
-    for k in (CHECKPOINTING_OFF, 4, 2):
+    for k in (CHECKPOINTING_OFF, 4, 2, -3):
         apply_checkpointing_policy(model, k)
         measured = _train_step(model, optimizer, tracker)
         predicted = predict_peak(reading, ONCE, k)
@@ -260,7 +260,7 @@ def test_one_checkpointed_step_predicts_every_relaxed_policy_and_numerics_do_not
     reference = _enabled(kind)
     reference.load_state_dict(model.state_dict())
     loss_full, grads_full = _grads(reference)
-    for k in (CHECKPOINTING_OFF, 4, 2):
+    for k in (CHECKPOINTING_OFF, 4, 2, -3):
         apply_checkpointing_policy(model, k)
         loss, grads = _grads(model)
         assert loss == loss_full and all(torch.equal(grads[n], grads_full[n]) for n in grads_full), k
@@ -292,7 +292,7 @@ def test_a_looped_decoder_is_priced_by_pass_and_its_loss_does_not_move():
     reference = _enabled("loop")
     reference.load_state_dict(model.state_dict())
     loss_full, grads_full = _grads(reference, seq=LOOP_SEQ)
-    for k in (CHECKPOINTING_OFF, 4, 2):
+    for k in (CHECKPOINTING_OFF, 4, 2, -3):
         apply_checkpointing_policy(model, k)
         loss, grads = _grads(model, seq=LOOP_SEQ)
         assert loss == loss_full and grads.keys() == grads_full.keys(), k
@@ -322,7 +322,7 @@ def test_every_step_of_the_ladder_moves_more_of_inkling2_minis_calls_into_recomp
     calls = layer_passes(Inkling2LoopTextConfig())
     assert len(calls) == 24 and sum(calls) == 48
     held = [unchecked_bytes(_memory(), calls, k) // 10 for k in candidate_policies(len(calls))]
-    assert held == [48, 41, 36, 32, 24, 0]
+    assert held == [48, 41, 36, 32, 24, 16, 12, 7, 0]
 
 
 @pytest.mark.parametrize("kind", ["dense", "moe"])
@@ -331,7 +331,7 @@ def test_the_prediction_holds_under_gradient_accumulation(kind):
     micro-step's first recompute."""
     tracker = _LiveBytes()
     model, optimizer, reading = _measured(kind, tracker, accumulation=2)
-    for k in (CHECKPOINTING_OFF, 4, 2):
+    for k in (CHECKPOINTING_OFF, 4, 2, -3):
         apply_checkpointing_policy(model, k)
         measured = _train_step(model, optimizer, tracker, accumulation=2)
         predicted = predict_peak(reading, ONCE, k)
@@ -367,6 +367,9 @@ def test_policy_switch_keeps_the_scoped_checkpoint_function_hf_re_enable_drops()
     assert apply_checkpointing_policy(model, 2) == LAYERS // 2 == checkpointed_layer_count(LAYERS, 2)
     layers = [m for m in model.modules() if isinstance(m, GradientCheckpointingLayer)]
     assert [layer.gradient_checkpointing for layer in layers] == [i % 2 == 0 for i in range(LAYERS)]
+    # A negative policy is the complement: every layer but each fourth.
+    assert apply_checkpointing_policy(model, -4) == LAYERS - 2 == checkpointed_layer_count(LAYERS, -4)
+    assert [layer.gradient_checkpointing for layer in layers] == [i % 4 != 0 for i in range(LAYERS)]
     assert all(getattr(layer._gradient_checkpointing_func, "_ep_scoped", False) for layer in layers)
     # HF's own disable installs the bare torch checkpoint (the EP dispatch replay would be gone).
     model.gradient_checkpointing_disable()
@@ -399,7 +402,7 @@ def test_the_plan_counts_and_sets_the_text_decoder_layers_on_every_family(name):
     for k in candidate_policies(text_layers):
         assert apply_checkpointing_policy(model, k) == checkpointed_layer_count(text_layers, k), k
         assert [layer.gradient_checkpointing for layer in layers] == [
-            k != CHECKPOINTING_OFF and i % k == 0 for i in range(text_layers)
+            (i % k == 0 if k > 0 else k < 0 and i % -k != 0) for i in range(text_layers)
         ], k
         assert all(m.gradient_checkpointing for m in others)
 
@@ -419,13 +422,14 @@ def _memory(**fields) -> StepMemory:
 
 def test_resolve_policy_takes_the_least_recompute_that_fits_a_reserved_and_non_torch_net_budget():
     step = _memory()
-    assert candidate_policies(LAYERS) == [CHECKPOINTING_OFF, 8, 4, 3, 2, 1]
+    # Past every second layer the negative policies checkpoint every layer but each third, fourth and eighth.
+    assert candidate_policies(LAYERS) == [CHECKPOINTING_OFF, 8, 4, 3, 2, -3, -4, -8, 1]
     # Past off every policy checkpoints at least an eighth of the layers.
-    assert candidate_policies(40) == [CHECKPOINTING_OFF, 8, 4, 3, 2, 1]
+    assert candidate_policies(40) == [CHECKPOINTING_OFF, 8, 4, 3, 2, -3, -4, -8, 1]
     assert candidate_policies(3) == [CHECKPOINTING_OFF, 3, 2, 1]
     assert candidate_policies(1) == [CHECKPOINTING_OFF, 1]
     # Every step checkpoints more layers than the last; at 4, 5 and 9 layers two policies would checkpoint as many.
-    for layers, policies in {4: [4, 3], 5: [4, 2], 6: [4, 2], 9: [8, 4, 2]}.items():
+    for layers, policies in {4: [4, 3, -4], 5: [4, 2], 6: [4, 2, -3], 9: [8, 4, 2, -3, -8]}.items():
         assert candidate_policies(layers) == [CHECKPOINTING_OFF, *policies, 1], layers
     for layers in range(1, 65):
         counts = [checkpointed_layer_count(layers, k) for k in candidate_policies(layers)]
@@ -434,10 +438,14 @@ def test_resolve_policy_takes_the_least_recompute_that_fits_a_reserved_and_non_t
     # off adds 8 * 10 to the head phase (170); every 4 checkpoints 2 layers: +60 -> head 150, backward 160.
     assert resolve_policy(step, ONCE, 160) == (4, 160)
     assert resolve_policy(step, ONCE, 99)[0] == 1  # nothing lighter fits
+    # Every layer but each third leaves 3 of 8 unchecked: +30 -> head 120, backward 130.
+    assert resolve_policy(step, ONCE, 130) == (-3, 130)
+    assert resolve_policy(step, ONCE, 119) == (-8, 110)
     # A floor bounds the choice from below and never relaxes what the budget needs.
     assert resolve_policy(step, ONCE, 10**9, floor_index=1)[0] == 8
     assert resolve_policy(step, ONCE, 160, floor_index=1)[0] == 4
-    assert resolve_policy(step, ONCE, 10**9, floor_index=5)[0] == 1
+    assert resolve_policy(step, ONCE, 10**9, floor_index=5)[0] == -3
+    assert resolve_policy(step, ONCE, 10**9, floor_index=8)[0] == 1
     # The optimizer phase is the same under every policy, so it floors the prediction.
     assert predict_peak(_memory(peak=300), ONCE, CHECKPOINTING_OFF) == 300
     assert plan_budget_bytes(step, 1000, ep_group_size=1) == 850
@@ -607,15 +615,16 @@ def _launch(tracker, output_dir: str, *, finish: bool, total_device_bytes: int =
     )
     _, flags = _drive(callback, "dense", tracker, output_dir, steps, finish=finish)
     every_n = callback.plan.every_n_layers
-    assert flags == [every_n != CHECKPOINTING_OFF and i % every_n == 0 for i in range(LAYERS)]  # it reached the layers
+    checkpointed = [(i % every_n == 0 if every_n > 0 else every_n < 0 and i % -every_n != 0) for i in range(LAYERS)]
+    assert flags == checkpointed  # it reached the layers
     return every_n
 
 
 def test_restarts_after_unfinished_runs_tighten_to_full_and_a_finished_run_lifts_the_floor(tmp_path):
     """The OOM-loop guard: each launch after an unfinished plan checkpoints at least one step more, down to full."""
     tracker, out = _LiveBytes(), str(tmp_path)
-    plans = [_launch(tracker, out, finish=False) for _ in range(7)]  # roomy: each measures off, then it crashes
-    assert plans == [CHECKPOINTING_OFF, 8, 4, 3, 2, 1, 1]
+    plans = [_launch(tracker, out, finish=False) for _ in range(10)]  # roomy: each measures off, then it crashes
+    assert plans == [CHECKPOINTING_OFF, 8, 4, 3, 2, -3, -4, -8, 1, 1]
     assert _launch(tracker, out, finish=True) == 1
     assert json.loads((tmp_path / RUN_PLAN_FILE).read_text())["finished"]
     assert _launch(tracker, out, finish=False) == CHECKPOINTING_OFF
