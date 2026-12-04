@@ -119,3 +119,7 @@ def test_a_keyword_argument_runs_upstream(monkeypatch):
     )
     LoraLinear.forward(layer, torch.randn(2, 24), adapter_names=["default", "default"])
     assert calls == [{"adapter_names": ["default", "default"]}]
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

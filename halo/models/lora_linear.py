@@ -1,9 +1,6 @@
-"""PEFT's LoRA ``Linear`` forward for the plain case, in three matmuls: ``x W^T``, ``x A^T`` and one in-place
-``addmm`` that adds ``scaling (x A^T) B^T``. Upstream's forward runs the base, the dropout and the two adapter
-projections as module calls, then scales the adapter output and adds it, which is two more passes over the output
-and several times the host work per call. Every other case (dropout, DoRA and other variants, several or mixed
-adapters, a merged or disabled adapter, hooks on a projection, autocast, another base than ``nn.Linear``) runs
-upstream's forward."""
+"""PEFT's LoRA ``Linear`` forward for the plain case, in three matmuls. Every other case (dropout, DoRA and other
+variants, several or mixed adapters, a merged or disabled adapter, hooks on a projection, autocast, another base
+than ``nn.Linear``) runs upstream's forward."""
 
 from __future__ import annotations
 
@@ -11,6 +8,7 @@ import torch
 import torch.nn.functional as F
 from peft.tuners.lora.layer import Linear
 
+from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.upstream.upstream_guard import verify_upstream_parameters
 
 UPSTREAM_LORA_LINEAR_FORWARD = Linear.forward
@@ -50,6 +48,9 @@ def _lean_projections(
 
 
 def _lora_linear_forward(self, x: torch.Tensor, *args, **kwargs) -> torch.Tensor:
+    """``x W^T``, ``x A^T`` and one in-place ``addmm`` that adds ``scaling (x A^T) B^T``. Upstream runs the base,
+    the dropout and the two adapter projections as module calls, then scales the adapter output and adds it: two
+    more passes over the output and several times the host work per call."""
     projections = None if args or kwargs else _lean_projections(self, x)
     if projections is None:
         return UPSTREAM_LORA_LINEAR_FORWARD(self, x, *args, **kwargs)
@@ -66,4 +67,4 @@ def apply_lean_lora_linear() -> None:
     if Linear.forward is _lora_linear_forward:
         return
     verify_upstream_parameters(Linear.forward, ("self", "x", "args", "kwargs"), "_lora_linear_forward")
-    Linear.forward = _lora_linear_forward
+    patch_layer_forward(Linear, _lora_linear_forward)

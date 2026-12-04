@@ -1,9 +1,7 @@
 """Inkling-2-Mini's message gate around its three projections, fused: the unweighted RMS norms of the hidden state
 and the message, concatenated in the down projection's dtype (one kernel each way), and the combine ``(1 - tanh(f))
 h + tanh(s) m`` of the two gate projections (one kernel each way). The projections stay module calls, so FSDP2's hooks
-and adapters see them. All arithmetic in fp32, as the eager gate's. Both kernels read the hidden state and the message
-at their own row stride, so a message that is one of four in a ``[..., 4, hidden]`` tensor is not copied first, and
-the combine reads the gate logits at the dtype the projections wrote."""
+and adapters see them. All arithmetic in fp32, as the eager gate's."""
 
 from __future__ import annotations
 
@@ -93,7 +91,8 @@ def _combine_bwd(
 
 def _rows(tensor: torch.Tensor, width: int) -> torch.Tensor:
     """``tensor`` as ``[rows, width]`` with unit column stride and any row stride, copied only where no such view
-    exists."""
+    exists. Both kernels read the hidden state and the message at their own row stride, so a message that is one of
+    four in a ``[..., 4, hidden]`` tensor is not copied first."""
     rows = tensor.reshape(-1, width)
     return rows if rows.stride(1) == 1 else rows.contiguous()
 
