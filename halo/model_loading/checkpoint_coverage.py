@@ -16,6 +16,7 @@ from transformers.utils import CONFIG_NAME
 
 from halo.checkpoint.format import ADAPTER_CONFIG_FILE
 from halo.env import env_flag, env_pinned
+from halo.model_loading.device_first_copy import cast_on_target_device
 from halo.model_loading.remote_code import reject_untieable_list_ties
 from halo.models.introspection.config_access import drop_toolkit_stamps
 from halo.models.upstream.conversion_overrides import verify_conversion_overrides_intact
@@ -127,7 +128,7 @@ def from_pretrained_verified(
     checkpoint (a keyed random init), which ``source`` names in the coverage report."""
     if model_name_or_path is not None:
         reject_adapter_directory(model_name_or_path)
-    with full_weights_on_every_rank():
+    with full_weights_on_every_rank(), cast_on_target_device():
         model, loading_info = model_class.from_pretrained(model_name_or_path, output_loading_info=True, **kwargs)
     if kwargs.get("config") is None:
         drop_toolkit_stamps(model.config)
