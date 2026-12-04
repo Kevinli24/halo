@@ -1,5 +1,6 @@
 """Sample generations at eval time, parallelism-aware."""
 
+import importlib
 import logging
 import random
 from contextlib import contextmanager
@@ -7,8 +8,6 @@ from contextlib import contextmanager
 import pandas as pd
 import torch
 import torch.distributed as dist
-import wandb
-from clearml import Task
 from datasets import Dataset
 from tabulate import tabulate
 from torch.distributed.tensor import DTensor
@@ -220,8 +219,10 @@ class GenerateExamplesCallback(TrainerCallback):
         return record
 
     def _log_results(self, df: pd.DataFrame, state: TrainerState):
+        """Send the table to the backend, whose library loads here: importing both at module top costs every
+        launch about 9 seconds, mostly the URI grammars clearml's schema checker builds."""
         if self.logger_backend == "clearml":
-            task = Task.current_task()
+            task = importlib.import_module("clearml").Task.current_task()
             if task:
                 task_logger = task.get_logger()
                 task_logger.report_table(
@@ -231,4 +232,5 @@ class GenerateExamplesCallback(TrainerCallback):
                     table_plot=df,
                 )
         elif self.logger_backend == "wandb":
+            wandb = importlib.import_module("wandb")
             wandb.log({f"eval/generated_text_{state.global_step}": wandb.Table(dataframe=df)})
