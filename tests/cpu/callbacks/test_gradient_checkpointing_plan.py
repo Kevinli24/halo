@@ -322,7 +322,7 @@ def test_every_step_of_the_ladder_moves_more_of_inkling2_minis_calls_into_recomp
     calls = layer_passes(Inkling2LoopTextConfig())
     assert len(calls) == 24 and sum(calls) == 48
     held = [unchecked_bytes(_memory(), calls, k) // 10 for k in candidate_policies(len(calls))]
-    assert held == [48, 41, 36, 32, 24, 16, 12, 7, 0]
+    assert held == [48, 41, 36, 32, 24, 16, 12, 7, 4, 1, 0]
 
 
 @pytest.mark.parametrize("kind", ["dense", "moe"])
@@ -424,8 +424,11 @@ def test_resolve_policy_takes_the_least_recompute_that_fits_a_reserved_and_non_t
     step = _memory()
     # Past every second layer the negative policies checkpoint every layer but each third, fourth and eighth.
     assert candidate_policies(LAYERS) == [CHECKPOINTING_OFF, 8, 4, 3, 2, -3, -4, -8, 1]
-    # Past off every policy checkpoints at least an eighth of the layers.
-    assert candidate_policies(40) == [CHECKPOINTING_OFF, 8, 4, 3, 2, -3, -4, -8, 1]
+    # Past off every policy checkpoints at least an eighth of the layers; a deep decoder gets two finer last steps.
+    assert candidate_policies(40) == [CHECKPOINTING_OFF, 8, 4, 3, 2, -3, -4, -8, -12, -24, 1]
+    # Inkling-2-Mini's 24 layers: every layer but each 12th leaves layers 0 and 12 unchecked, each 24th layer 0 alone.
+    assert candidate_policies(24)[-4:] == [-8, -12, -24, 1]
+    assert [checkpointed_layer_count(24, k) for k in (-8, -12, -24)] == [21, 22, 23]
     assert candidate_policies(3) == [CHECKPOINTING_OFF, 3, 2, 1]
     assert candidate_policies(1) == [CHECKPOINTING_OFF, 1]
     # Every step checkpoints more layers than the last; at 4, 5 and 9 layers two policies would checkpoint as many.

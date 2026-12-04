@@ -163,11 +163,11 @@ def predict_peak(step: StepMemory, layer_calls: tuple[int, ...], every_n_layers:
 
 
 def candidate_policies(num_layers: int) -> list[int]:
-    """From least to most recompute: off, every 8th, 4th, 3rd and 2nd layer, then every layer but each 3rd, 4th and
-    8th (the negative policies), then every layer. Every step checkpoints more layers than the last, so a restart
-    whose floor rises one step (:func:`recompute_floor_index`) always moves activations into recompute."""
+    """From least to most recompute: off, every 8th, 4th, 3rd and 2nd layer, then every layer but each 3rd, 4th, 8th,
+    12th and 24th (the negative policies), then every layer. Every step checkpoints more layers than the last, so a
+    restart whose floor rises one step (:func:`recompute_floor_index`) always moves activations into recompute."""
     policies, checkpointed = [CHECKPOINTING_OFF], 0
-    for k in (8, 4, 3, 2, -3, -4, -8):
+    for k in (8, 4, 3, 2, -3, -4, -8, -12, -24):
         count = checkpointed_layer_count(num_layers, k)
         if abs(k) <= num_layers and checkpointed < count < num_layers:
             policies.append(k)
