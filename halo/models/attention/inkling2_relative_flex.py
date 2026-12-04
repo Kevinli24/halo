@@ -5,7 +5,6 @@ FlexAttention with one block mask per row, and a KV-cache decode step the eager 
 
 from __future__ import annotations
 
-import functools
 import logging
 from typing import NamedTuple
 
@@ -37,18 +36,6 @@ _ATTENTION_CLASSES = (
 # Backward tiles of the 16-bit head_dim-128 kernels: the defaults, with a score_mod reading a captured tensor, exceed
 # SM100's 227 KiB of shared memory per block. fp32 inputs keep the defaults, whose fp32 accumulation these tiles drop.
 _KERNEL_OPTIONS = {"BLOCK_M1": 32, "BLOCK_N1": 64, "BLOCK_M2": 64, "BLOCK_N2": 32}
-# Hopper (SM 9.0): the forward at 64x64 tiles on four warps and two stages, bit-identical to the defaults. One
-# full-attention call at 8,192 tokens, forward and backward on an H200: 24.7 ms against 30.9 at Inkling-2-Mini's 24
-# query heads, 48.4 against 59.4 at Inkling-2-Small's 48. Blackwell keeps the options above until measured there.
-_HOPPER_KERNEL_OPTIONS = {**_KERNEL_OPTIONS, "BLOCK_M": 64, "BLOCK_N": 64, "num_warps": 4, "num_stages": 2}
-
-
-@functools.cache
-def _kernel_options(device: torch.device) -> dict:
-    """The 16-bit kernels' options on ``device``."""
-    hopper = device.type == "cuda" and torch.cuda.get_device_capability(device) == (9, 0)
-    return _HOPPER_KERNEL_OPTIONS if hopper else _KERNEL_OPTIONS
-
 
 # FlexAttention's block-sparsity tile.
 _TILE = 128
@@ -275,7 +262,7 @@ def inkling2_relative_flex_attention(
                 scale=scaling,
                 enable_gqa=key.shape[1] != query.shape[1],
                 return_aux=AuxRequest(lse=True),
-                kernel_options=None if query.dtype == torch.float32 else _kernel_options(query.device),
+                kernel_options=None if query.dtype == torch.float32 else _KERNEL_OPTIONS,
             )
             outputs.append(out)
             normalizers.append(aux.lse)
