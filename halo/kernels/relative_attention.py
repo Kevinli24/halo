@@ -36,6 +36,15 @@ _DEFAULT = {
 # Queries per program of the kernel that reads ``rowsum(dO * O)``.
 _DELTA_ROWS = 64
 
+# Triton compiles one more binary where an integer argument is 1 or a multiple of 16. A size or a stride would
+# then select a binary no warm-up launched, mid-run, so none of them keys one.
+# The heads, the length and the extent, and every tensor's strides (``s<tensor><dimension>``).
+_SIZES = ["H", "KVH", "L", "E", "sfb", "svalb", "sqstop_b"] + [
+    f"s{tensor}{dimension}"
+    for tensor in ("q", "k", "v", "r", "o", "s", "do", "ds", "dk", "dv", "dq", "dr")
+    for dimension in "bhmne"
+]
+
 
 @functools.cache
 def _launches(device_index: int) -> dict[str, dict]:
@@ -56,7 +65,7 @@ def _scores(q, k, rel_rows, stride_re, offs_m, offs_n, first_q, valid_n, L, E, q
     return tl.where(mask, s, float("-inf")), mask, d
 
 
-@triton.jit
+@triton.jit(do_not_specialize=_SIZES)
 def _fwd(
     Q, K, V, REL, FIRST, VALID, OUT, LSE, SINK,
     sqb, sqh, sqm, skb, skh, skn, svb, svh, svn, srb, srh, srm, sre, sob, soh, som, sfb, svalb, ssb, ssh, ssm,
@@ -119,7 +128,7 @@ def _fwd(
     tl.store(LSE + bh * L + offs_m, lse, mask=row_live)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=_SIZES)
 def _delta(
     DO, OUT, LSE, DLSE, SINK, DELTA, DSINK,
     sdob, sdoh, sdom, sob, soh, som, ssb, ssh, ssm, sdsb, sdsh, sdsm,
@@ -148,7 +157,7 @@ def _delta(
         tl.store(DSINK + b * sdsb + h * sdsh + offs_m * sdsm, dsink.to(DSINK.dtype.element_ty), mask=row_live)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=_SIZES)
 def _bwd_dkdv(
     Q, K, V, REL, FIRST, VALID, DO, LSE, DELTA, DK, DV, QSTOP,
     sqb, sqh, sqm, skb, skh, skn, svb, svh, svn, srb, srh, srm, sre, sdob, sdoh, sdom, sfb, svalb,
@@ -197,7 +206,7 @@ def _bwd_dkdv(
     tl.store(DV + b * sdvb + kvh * sdvh + dv_cols, dv.to(DV.dtype.element_ty), mask=col_live[:, None])
 
 
-@triton.jit
+@triton.jit(do_not_specialize=_SIZES)
 def _bwd_dq(
     Q, K, V, REL, FIRST, VALID, DO, LSE, DELTA, DQ, DREL,
     sqb, sqh, sqm, skb, skh, skn, svb, svh, svn, srb, srh, srm, sre, sdob, sdoh, sdom, sfb, svalb,

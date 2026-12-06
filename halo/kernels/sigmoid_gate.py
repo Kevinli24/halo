@@ -8,9 +8,11 @@ import triton
 import triton.language as tl
 
 _ELEMENTS = 4096
+# Triton compiles one more binary where an integer argument is 1 or a multiple of 16. A size or a stride would
+# then select a binary no warm-up launched, mid-run, so none of them keys one.
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["n"])
 def _fwd(x_ptr, g_ptr, out_ptr, n, BLOCK: tl.constexpr):
     offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     live = offs < n
@@ -19,7 +21,7 @@ def _fwd(x_ptr, g_ptr, out_ptr, n, BLOCK: tl.constexpr):
     tl.store(out_ptr + offs, (x * g).to(out_ptr.dtype.element_ty), mask=live)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["n"])
 def _bwd(x_ptr, g_ptr, dout_ptr, dx_ptr, dg_ptr, n, BLOCK: tl.constexpr):
     offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     live = offs < n

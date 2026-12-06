@@ -23,6 +23,9 @@ def _load_width(hidden: int) -> int:
 # Positions per program of the queries' gradient, and the columns it spans.
 _DQ_ROWS = 64
 _DQ_COLS = 256
+# Triton compiles one more binary where an integer argument is 1 or a multiple of 16. A size or a stride would
+# then select a binary no warm-up launched, mid-run, so none of them keys one.
+_SIZES = ["n_rows", "n_blocks", "stride_blocks_row", "stride_partial_row"]
 
 
 @triton.jit
@@ -51,7 +54,7 @@ def _column(matrix, states, n):
     return tl.sum(tl.where(states[None, :] == n, matrix, 0.0), axis=1)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=_SIZES)
 def _fwd_kernel(
     blocks_ptr,
     partial_ptr,
@@ -104,7 +107,7 @@ def _fwd_kernel(
         tl.store(out_ptr + row * Q * H + q_rows[:, None] * H + cols[None, :], acc, mask=q_live[:, None])
 
 
-@triton.jit
+@triton.jit(do_not_specialize=_SIZES)
 def _bwd_kernel(
     blocks_ptr,
     partial_ptr,
@@ -173,7 +176,7 @@ def _bwd_kernel(
                 tl.store(dpartial_ptr + row * stride_partial_row + cols, dx.to(dpartial_ptr.dtype.element_ty))
 
 
-@triton.jit
+@triton.jit(do_not_specialize=_SIZES)
 def _dquery_kernel(
     blocks_ptr,
     partial_ptr,

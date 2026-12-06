@@ -16,8 +16,11 @@ from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, eager_mask,
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 from halo.kernels.relative_attention import RELATIVE_ATTENTION_HEAD_DIMS, relative_attention
+from halo.log import warn_once
+from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
+_warned_fallbacks: set[tuple[torch.dtype, int]] = set()
 
 INKLING2_RELATIVE_FLEX = "inkling2_relative_flex"
 
@@ -112,11 +115,25 @@ def _key_bounds(
 
 
 def _runs_fused(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor) -> bool:
-    return (
-        query.is_cuda
-        and query.dtype == key.dtype == value.dtype == torch.bfloat16
-        and query.shape[-1] in RELATIVE_ATTENTION_HEAD_DIMS
-    )
+    """Whether the fused kernels take the call: bf16 heads of a width they span, on CUDA. Any other CUDA call runs
+    the compiled FlexAttention and says so once on rank 0."""
+    if not query.is_cuda:
+        return False
+    width = query.shape[-1]
+    if query.dtype == key.dtype == value.dtype == torch.bfloat16 and width in RELATIVE_ATTENTION_HEAD_DIMS:
+        return True
+    if is_global_main_process():
+        warn_once(
+            logger,
+            _warned_fallbacks,
+            (query.dtype, width),
+            "%s runs compiled FlexAttention on %s heads of width %d: its fused kernels take bf16 heads of %s.",
+            INKLING2_RELATIVE_FLEX,
+            query.dtype,
+            width,
+            RELATIVE_ATTENTION_HEAD_DIMS,
+        )
+    return False
 
 
 def _row_block_masks(

@@ -6,6 +6,7 @@ the short convolutions, with the key and value norms, the L2 clips and the outpu
 from __future__ import annotations
 
 import functools
+import logging
 import math
 
 import torch
@@ -25,11 +26,17 @@ from halo.kernels.short_convolution import (
     supports_short_convolution,
 )
 from halo.kernels.sigmoid_gate import sigmoid_gate
+from halo.log import warn_once
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
+from halo.models.families.inkling2_warmup import warm_inkling2_kernels
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
+from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.segment_markers import positions_restart
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
+from halo.runtime.ranks import is_global_main_process
+
+logger = logging.getLogger(__name__)
 
 # ``Inkling2TopKRouter``'s renormalization floor.
 _TOPK_WEIGHT_NORM_EPS = 1e-20
@@ -43,6 +50,30 @@ UPSTREAM_MESSAGE_ATTENTION_RESIDUAL_FORWARD = inkling2_loop_modeling.Inkling2Loo
 # whether a row restarts.
 _CROSSING_TAPS_ATTR = "_inkling2_crossing_taps"
 _RESTARTS_ATTR = "_inkling2_restarts"
+_warned_fallbacks: set[tuple[str, str]] = set()
+
+
+def _log_fallback(kernel: str, reason: str) -> None:
+    """A CUDA call the fused ``kernel`` cannot take runs the unfused arithmetic: its reason, once on rank 0. A call
+    off CUDA or under a KV cache is expected and never logged."""
+    if is_global_main_process():
+        message = "Inkling 2's %s runs unfused on CUDA: %s."
+        warn_once(logger, _warned_fallbacks, (kernel, reason), message, kernel, reason)
+
+
+def _fuses_block_residual(partial_block_states: torch.Tensor) -> bool:
+    hidden_size = partial_block_states.shape[-1]
+    if not partial_block_states.is_cuda or hidden_size % BLOCK_RESIDUAL_WIDTH == 0:
+        return partial_block_states.is_cuda
+    _log_fallback("block attention residual", f"hidden size {hidden_size}, not a multiple of {BLOCK_RESIDUAL_WIDTH}")
+    return False
+
+
+def _fuses_l2_clip(hidden_states: torch.Tensor) -> bool:
+    if supports_l2_clip(hidden_states) or not hidden_states.is_cuda:
+        return hidden_states.is_cuda
+    _log_fallback("L2 clip", f"states of shape {tuple(hidden_states.shape)} have no power-of-two head width from 16")
+    return False
 
 
 def _router_forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -62,8 +93,7 @@ def _block_attention_residual_forward(self, block_states, partial_block_states):
     memory-efficient kernel's backward holds a gradient tile of a whole query block per position, three times this peak
     at Inkling-2-Small's width; upstream's attention interface runs the eager attention for this family, the same two
     matmuls. On CUDA it runs fused (``block_attention_residual``), which holds no fp32 copy of the states."""
-    hidden_size = partial_block_states.shape[-1]
-    if partial_block_states.is_cuda and hidden_size % BLOCK_RESIDUAL_WIDTH == 0:
+    if _fuses_block_residual(partial_block_states):
         return block_attention_residual(block_states, partial_block_states, self.query, self.norm.eps).unbind(-2)
     stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2).float()
     stacked_states = self.norm(stacked_states)
@@ -106,7 +136,7 @@ def _message_attention_residual_forward(self, block_states, partial_block_states
     pass's block states, as :func:`_block_attention_residual_forward`. Upstream hands them to the attention interface,
     which under ``inkling2_relative_flex`` would run the toolkit kernel on a call that has no heads. On CUDA it runs
     the fused ``block_attention_residual`` with this layer's four queries."""
-    if partial_block_states.is_cuda and partial_block_states.shape[-1] % BLOCK_RESIDUAL_WIDTH == 0:
+    if _fuses_block_residual(partial_block_states):
         return block_attention_residual(block_states, partial_block_states, self.query[loop_layer_idx], self.norm.eps)
     stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2).float()
     stacked_states = self.norm(stacked_states)
@@ -237,14 +267,21 @@ def _fused_convolution(
     convolution, its per-token taps from ``dynamic_input``; None where it does not apply (a bias, a mask that is not
     ``[batch, tokens]``, ``seq_idx`` without restarting positions, heads off the tile)."""
     dynamic = dynamic_input is not None
-    if (not dynamic and convolution.conv1d.bias is not None) or (conv_mask is not None and conv_mask.dim() != 2):
+    if not hidden_states.is_cuda:
         return None
-    if not supports_short_convolution(hidden_states, norm, head_width, dynamic):
-        return None
-    if dynamic and hidden_states.shape[-1] != convolution.num_heads * head_width:
-        return None
-    taps = _layer_crossing_taps(convolution, hidden_states)
-    if not taps and kwargs.get("seq_idx") is not None:
+    taps, reason = (), None
+    if not dynamic and convolution.conv1d.bias is not None:
+        reason = "a convolution bias"
+    elif conv_mask is not None and conv_mask.dim() != 2:
+        reason = f"a mask of shape {tuple(conv_mask.shape)}, not [batch, tokens]"
+    elif not supports_short_convolution(hidden_states, norm, head_width, dynamic) or (
+        dynamic and hidden_states.shape[-1] != convolution.num_heads * head_width
+    ):
+        reason = f"states of shape {tuple(hidden_states.shape)} off its tile (heads of {head_width})"
+    elif not (taps := _layer_crossing_taps(convolution, hidden_states)) and kwargs.get("seq_idx") is not None:
+        reason = "seq_idx without position_ids that restart"
+    if reason is not None:
+        _log_fallback("short convolution", reason)
         return None
     positions = convolution.document_positions if taps else None
     if not dynamic:
@@ -368,7 +405,7 @@ def _l2_clip_forward(upstream):
     """The fused ``l2_clip`` on CUDA."""
 
     def forward(self, hidden_states):
-        if not supports_l2_clip(hidden_states):
+        if not _fuses_l2_clip(hidden_states):
             return upstream(self, hidden_states)
         return l2_clip(hidden_states, self.threshold)
 
@@ -379,7 +416,7 @@ def _scaled_l2_clip_forward(upstream):
     """The fused ``l2_clip`` with the learned scale on CUDA."""
 
     def forward(self, hidden_states, position_ids=None):
-        if not supports_l2_clip(hidden_states):
+        if not _fuses_l2_clip(hidden_states):
             return upstream(self, hidden_states, position_ids)
         return l2_clip(hidden_states, self.threshold, self.scale)
 
@@ -391,13 +428,16 @@ def _log_scaled_l2_clip_forward(upstream):
     ``[batch or 1, tokens]`` of the states."""
 
     def forward(self, hidden_states, position_ids):
+        if not _fuses_l2_clip(hidden_states):
+            return upstream(self, hidden_states, position_ids)
         if (
-            not supports_l2_clip(hidden_states)
-            or position_ids is None
+            position_ids is None
             or position_ids.dim() != 2
             or position_ids.shape[-1] != hidden_states.shape[-3]
             or position_ids.shape[0] not in (1, hidden_states.shape[0])
         ):
+            shape = None if position_ids is None else tuple(position_ids.shape)
+            _log_fallback("log-scaled L2 clip", f"position_ids of shape {shape}, not [batch or 1, tokens]")
             return upstream(self, hidden_states, position_ids)
         log_scale = self.log_scale
         return l2_clip(
@@ -501,7 +541,8 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
 
 
 def apply_inkling2_patches() -> None:
-    """Inkling 2's and Inkling-2-Mini's modules, each patched once."""
+    """Inkling 2's and Inkling-2-Mini's modules, each patched once, and the load-time warm-up of their kernels."""
+    register_kernel_warmup(warm_inkling2_kernels)
     _patch_module(inkling2_modeling, "Inkling2", ("SlidingDecoderLayer", "FullDecoderLayer"))
     message_residual = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual
     message_gate = inkling2_loop_modeling.Inkling2LoopMessageGate

@@ -10,6 +10,9 @@ import triton
 import triton.language as tl
 
 _TOKENS = 32
+# Triton compiles one more binary where an integer argument is 1 or a multiple of 16. A size or a stride would
+# then select a binary no warm-up launched, mid-run, so none of them keys one.
+_SIZES = ["N", "H"]
 
 
 @triton.jit
@@ -41,7 +44,7 @@ def _load(
     return x, v, tau, offs, live
 
 
-@triton.jit
+@triton.jit(do_not_specialize=_SIZES)
 def _fwd(
     x_ptr,
     scale_ptr,
@@ -66,7 +69,7 @@ def _fwd(
     tl.store(out_ptr + offs, out.to(out_ptr.dtype.element_ty), mask=live[:, None])
 
 
-@triton.jit
+@triton.jit(do_not_specialize=_SIZES)
 def _bwd(
     x_ptr,
     scale_ptr,
