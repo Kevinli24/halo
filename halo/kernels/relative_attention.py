@@ -36,14 +36,12 @@ _DEFAULT = {
 # Queries per program of the kernel that reads ``rowsum(dO * O)``.
 _DELTA_ROWS = 64
 
-# Triton compiles one more binary where an integer argument is 1 or a multiple of 16. A size or a stride would
-# then select a binary no warm-up launched, mid-run, so none of them keys one.
-# The heads, the length and the extent, and every tensor's strides (``s<tensor><dimension>``).
-_SIZES = ["H", "KVH", "L", "E", "sfb", "svalb", "sqstop_b"] + [
-    f"s{tensor}{dimension}"
-    for tensor in ("q", "k", "v", "r", "o", "s", "do", "ds", "dk", "dv", "dq", "dr")
-    for dimension in "bhmne"
-]
+# Triton compiles one more binary where an integer argument is 1 or a multiple of 16, and loads a row as whole
+# vectors only where it knows the row starts at such a multiple. The batch, head and row strides of the bias and
+# the sinks, whose layout is the caller's and whose entries are read apart, and the query stops' stride key none.
+# The length and the bounds' stride keep the key, so the warm-up launches a length of each kind; a head-wide
+# tensor's strides are multiples of the head width at every length, and the bias's last one is always 1.
+_UNKEYED = ["sqstop_b"] + [f"s{tensor}{dimension}" for tensor in ("r", "s", "ds", "dr") for dimension in "bhm"]
 
 
 @functools.cache
@@ -65,7 +63,7 @@ def _scores(q, k, rel_rows, stride_re, offs_m, offs_n, first_q, valid_n, L, E, q
     return tl.where(mask, s, float("-inf")), mask, d
 
 
-@triton.jit(do_not_specialize=_SIZES)
+@triton.jit(do_not_specialize=_UNKEYED)
 def _fwd(
     Q, K, V, REL, FIRST, VALID, OUT, LSE, SINK,
     sqb, sqh, sqm, skb, skh, skn, svb, svh, svn, srb, srh, srm, sre, sob, soh, som, sfb, svalb, ssb, ssh, ssm,
@@ -128,7 +126,7 @@ def _fwd(
     tl.store(LSE + bh * L + offs_m, lse, mask=row_live)
 
 
-@triton.jit(do_not_specialize=_SIZES)
+@triton.jit(do_not_specialize=_UNKEYED)
 def _delta(
     DO, OUT, LSE, DLSE, SINK, DELTA, DSINK,
     sdob, sdoh, sdom, sob, soh, som, ssb, ssh, ssm, sdsb, sdsh, sdsm,
@@ -157,7 +155,7 @@ def _delta(
         tl.store(DSINK + b * sdsb + h * sdsh + offs_m * sdsm, dsink.to(DSINK.dtype.element_ty), mask=row_live)
 
 
-@triton.jit(do_not_specialize=_SIZES)
+@triton.jit(do_not_specialize=_UNKEYED)
 def _bwd_dkdv(
     Q, K, V, REL, FIRST, VALID, DO, LSE, DELTA, DK, DV, QSTOP,
     sqb, sqh, sqm, skb, skh, skn, svb, svh, svn, srb, srh, srm, sre, sdob, sdoh, sdom, sfb, svalb,
@@ -206,7 +204,7 @@ def _bwd_dkdv(
     tl.store(DV + b * sdvb + kvh * sdvh + dv_cols, dv.to(DV.dtype.element_ty), mask=col_live[:, None])
 
 
-@triton.jit(do_not_specialize=_SIZES)
+@triton.jit(do_not_specialize=_UNKEYED)
 def _bwd_dq(
     Q, K, V, REL, FIRST, VALID, DO, LSE, DELTA, DQ, DREL,
     sqb, sqh, sqm, skb, skh, skn, svb, svh, svn, srb, srh, srm, sre, sdob, sdoh, sdom, sfb, svalb,

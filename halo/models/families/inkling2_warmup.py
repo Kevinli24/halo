@@ -100,7 +100,7 @@ def _layer_layouts(layer: nn.Module) -> set[tuple]:
                     dtype,
                     taps_weight.dtype,
                     dynamic_dtype,
-                    module.head_dim,
+                    taps_weight.shape[0] if fixed else convolution.num_heads * module.head_dim,
                     convolution.conv_kernel_size,
                     norm,
                     module.head_dim,

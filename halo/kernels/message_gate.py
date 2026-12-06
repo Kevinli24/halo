@@ -10,12 +10,8 @@ import triton
 import triton.language as tl
 from triton.language.extra.libdevice import tanh
 
-# Triton compiles one more binary where an integer argument is 1 or a multiple of 16. A size or a stride would
-# then select a binary no warm-up launched, mid-run, so none of them keys one.
-_STRIDES = ["h_stride", "m_stride"]
 
-
-@triton.jit(do_not_specialize=_STRIDES)
+@triton.jit
 def _norm_pair_fwd(h_ptr, m_ptr, out_ptr, rstd_ptr, eps, h_stride, m_stride, H: tl.constexpr, BLOCK: tl.constexpr):
     row = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, BLOCK)
@@ -30,7 +26,7 @@ def _norm_pair_fwd(h_ptr, m_ptr, out_ptr, rstd_ptr, eps, h_stride, m_stride, H: 
     tl.store(out_ptr + row * 2 * H + H + cols, (m * rm).to(out_ptr.dtype.element_ty), mask=live)
 
 
-@triton.jit(do_not_specialize=_STRIDES)
+@triton.jit
 def _norm_pair_bwd(
     h_ptr, m_ptr, rstd_ptr, dout_ptr, dh_ptr, dm_ptr, h_stride, m_stride, H: tl.constexpr, BLOCK: tl.constexpr
 ):
@@ -50,7 +46,7 @@ def _norm_pair_bwd(
         tl.store(dx_ptr + row * H + cols, dx.to(dx_ptr.dtype.element_ty), mask=live)
 
 
-@triton.jit(do_not_specialize=_STRIDES)
+@triton.jit
 def _combine_fwd(f_ptr, s_ptr, h_ptr, m_ptr, out_ptr, h_stride, m_stride, H: tl.constexpr, BLOCK: tl.constexpr):
     row = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, BLOCK)
@@ -62,7 +58,7 @@ def _combine_fwd(f_ptr, s_ptr, h_ptr, m_ptr, out_ptr, h_stride, m_stride, H: tl.
     tl.store(out_ptr + row * H + cols, (1 - f) * h + s * m, mask=live)
 
 
-@triton.jit(do_not_specialize=_STRIDES)
+@triton.jit
 def _combine_bwd(
     f_ptr,
     s_ptr,

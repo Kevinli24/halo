@@ -15,9 +15,6 @@ NORM_NONE, NORM_L2_CLIP, NORM_RMS = 0, 1, 2
 _CHANNELS = 128
 _TOKENS_FWD = 32
 _TOKENS_BWD = 16
-# Triton compiles one more binary where an integer argument is 1 or a multiple of 16. A size or a stride would
-# then select a binary no warm-up launched, mid-run, so none of them keys one.
-_SIZES = ["T", "C", "H"]
 
 
 @triton.jit
@@ -86,7 +83,13 @@ def _norm_bwd(y, d, param, width: tl.constexpr, NORM: tl.constexpr):
     return d
 
 
-@triton.jit(do_not_specialize=_SIZES)
+# Triton compiles one more binary where an integer argument is 1 or a multiple of 16. The length changes from batch to
+# batch, so it keys none. The width and the head count are the model's: the warm-up launches their binary, and the
+# width's key is what lets a row load as whole vectors.
+_UNKEYED = ["T"]
+
+
+@triton.jit(do_not_specialize=_UNKEYED)
 def _fwd(
     x_ptr,
     w_ptr,
@@ -150,7 +153,7 @@ def _grad_at(
     return d * out_scale
 
 
-@triton.jit(do_not_specialize=_SIZES)
+@triton.jit(do_not_specialize=_UNKEYED)
 def _bwd(
     x_ptr,
     w_ptr,

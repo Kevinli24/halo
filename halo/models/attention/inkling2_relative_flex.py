@@ -5,6 +5,7 @@ FlexAttention with one block mask per row, and a KV-cache decode step the eager 
 
 from __future__ import annotations
 
+import itertools
 import logging
 from typing import NamedTuple
 
@@ -334,9 +335,12 @@ def warm_inkling2_relative_flex_kernels(
         device = torch.device(f"cuda:{torch.cuda.current_device()}")
     for call in sorted(calls, key=str):
         span = max(call.extent, _TILE)
-        seq = 2 * span + 3  # past the relative extent (a sliding layer's window), off the tile edge; two documents
-        position_ids = torch.cat([torch.arange(span), torch.arange(seq - span)]).to(device).unsqueeze(0)
-        for records_grad in (True, False):
+        # Past the relative extent (a sliding layer's window), off the tile edge; two documents. The fused kernels key
+        # a binary on a length that is a multiple of 16, so they launch at one of each kind.
+        fused = device.type == "cuda" and dtype == torch.bfloat16 and call.head_dim in RELATIVE_ATTENTION_HEAD_DIMS
+        lengths = (2 * span + 3, 16 * (span // 8 + 1)) if fused else (2 * span + 3,)
+        for seq, records_grad in itertools.product(lengths, (True, False)):
+            position_ids = torch.cat([torch.arange(span), torch.arange(seq - span)]).to(device).unsqueeze(0)
 
             def zeros(*shape, records_grad=records_grad) -> torch.Tensor:
                 return torch.zeros(shape, device=device, dtype=dtype, requires_grad=records_grad)

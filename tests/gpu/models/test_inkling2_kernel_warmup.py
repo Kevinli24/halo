@@ -30,9 +30,14 @@ ROWS = ((1, 256), (3, 37), (16, 48))
 DOCUMENTS = (20, 33, 11)
 
 
-def _compiled_binaries() -> int:
+def _compiled_binaries() -> set[tuple[str, str]]:
+    """``(kernel, key)`` per compiled binary: the key holds what Triton specialized it on."""
     device = torch.cuda.current_device()
-    return sum(len(fn.device_caches[device][0]) for fn in KERNELS)
+    return {
+        (f"{fn.__module__.rsplit('.', 1)[-1]}.{fn.__name__}", str(key))
+        for fn in KERNELS
+        for key in fn.device_caches[device][0]
+    }
 
 
 def _clear_kernel_caches() -> None:
@@ -79,13 +84,16 @@ def check_no_step_compiles_after_the_warm_up() -> None:
     with mock.patch.object(inkling2_warmup, "get_global_world_size", return_value=2):
         _warm(model)
     warm = _compiled_binaries()
-    log(f"  the warm-ups compiled {warm} binaries in {time.perf_counter() - started:.1f} s")
-    assert warm > 0, "the warm-ups compiled nothing"
+    log(f"  the warm-ups compiled {len(warm)} binaries in {time.perf_counter() - started:.1f} s")
+    assert warm, "the warm-ups compiled nothing"
     for trained in (False, True):
         model.requires_grad_(trained)
         _steps(model)
-        late = _compiled_binaries() - warm
-        assert late == 0, f"{late} binaries compiled in a step, weights {'trained' if trained else 'frozen'}"
+        late = sorted(_compiled_binaries() - warm)
+        for kernel, key in late:
+            log(f"  compiled in a step: {kernel} {key}")
+        weights = "trained" if trained else "frozen"
+        assert not late, f"compiled in a step, weights {weights}: {sorted({kernel for kernel, _ in late})}"
 
 
 def check_one_process_compiles_at_first_use() -> None:
@@ -94,9 +102,9 @@ def check_one_process_compiles_at_first_use() -> None:
     model.requires_grad_(False)
     _clear_kernel_caches()
     kernel_warmups.warm_registered_kernels(model)
-    assert _compiled_binaries() == 0, "a run of one process warmed its kernels at the load"
+    assert not _compiled_binaries(), "a run of one process warmed its kernels at the load"
     _step(model, 1, 48)
-    assert _compiled_binaries() > 0
+    assert _compiled_binaries()
 
 
 def check_a_declined_cuda_call_says_why_once() -> None:
