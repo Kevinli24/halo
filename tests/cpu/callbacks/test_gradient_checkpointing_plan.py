@@ -48,6 +48,7 @@ from halo.models.gradient_checkpointing_plan import (
     apply_checkpointing_policy,
     candidate_policies,
     checkpointed_layer_count,
+    fill_policy,
     plan_budget_bytes,
     plan_layer_calls,
     plan_layers,
@@ -325,6 +326,30 @@ def test_every_step_of_the_ladder_moves_more_of_inkling2_minis_calls_into_recomp
     assert held == [48, 41, 36, 32, 24, 16, 12, 7, 4, 1, 0]
 
 
+def test_the_fill_spends_what_a_ladder_step_strands_on_the_layers_of_the_fewest_calls():
+    """Inkling-2-Mini's layout again, a first-pass call holding 8 and a later one 10. Every layer but each 8th
+    leaves 7 calls unchecked where the budget holds the 12 single-call layers, which only a tighter step and its
+    fill reach."""
+    calls = layer_passes(Inkling2LoopTextConfig())
+    step = _memory(pass_recompute_bytes=(9, 11, 11))
+    assert resolve_policy(step, calls, 196) == (-8, 164)
+    singles = tuple(index for index, count in enumerate(calls) if count == 1)
+    # Every layer but the first and its fill tie with full checkpointing and its fill; the lighter step wins.
+    assert fill_policy(step, calls, 196) == (-24, singles[1:], 196)
+    assert predict_peak(step, calls, -24, singles[1:]) == 196 == 100 + unchecked_bytes(step, calls, 1, singles)
+    assert checkpointed_layer_count(len(calls), -24, singles[1:]) == 12
+    # One byte less and 11 calls fit: every layer but each 12th reaches them first, with seven single-call layers.
+    assert fill_policy(step, calls, 195) == (-12, singles[1:8], 192)
+    # A floored run takes its ladder step alone, and so does a budget nothing fits.
+    floor = candidate_policies(len(calls)).index(-8)
+    assert fill_policy(step, calls, 196, floor) == (-8, (), 164)
+    assert fill_policy(step, calls, 99) == (1, (), 100)
+    # Layers of one call each: the ladder's steps are one layer apart, so nothing is left to fill.
+    for budget in (10**9, 165, 155, 135, 99):
+        every_n, predicted = resolve_policy(_memory(), ONCE, budget)
+        assert fill_policy(_memory(), ONCE, budget) == (every_n, (), predicted)
+
+
 @pytest.mark.parametrize("kind", ["dense", "moe"])
 def test_the_prediction_holds_under_gradient_accumulation(kind):
     """Each micro-step's backward starts on the gradients it accumulated, so the head phase is read at every
@@ -370,6 +395,9 @@ def test_policy_switch_keeps_the_scoped_checkpoint_function_hf_re_enable_drops()
     # A negative policy is the complement: every layer but each fourth.
     assert apply_checkpointing_policy(model, -4) == LAYERS - 2 == checkpointed_layer_count(LAYERS, -4)
     assert [layer.gradient_checkpointing for layer in layers] == [i % 4 != 0 for i in range(LAYERS)]
+    # The fill's layers stay unchecked on top of the policy.
+    assert apply_checkpointing_policy(model, -4, (1, 4)) == LAYERS - 3
+    assert [layer.gradient_checkpointing for layer in layers] == [i not in (0, 1, 4) for i in range(LAYERS)]
     assert all(getattr(layer._gradient_checkpointing_func, "_ep_scoped", False) for layer in layers)
     # HF's own disable installs the bare torch checkpoint (the EP dispatch replay would be gone).
     model.gradient_checkpointing_disable()
@@ -852,9 +880,13 @@ def test_the_callback_plans_a_looped_decoder_from_its_passes(tmp_path):
         reader=_reader(tracker),
     )
     trace, flags = _drive(callback, "loop", tracker, str(tmp_path), 3, seq=LOOP_SEQ)
-    assert callback.plan.every_n_layers == 2 and flags == [index % 2 == 0 for index in range(LAYERS)]
+    plan = callback.plan
+    print(json.dumps({"every_n": plan.every_n_layers, "unchecked": plan.unchecked_layers, "flags": flags}))
+    # The fill leaves one of the single-call layers every 2 checkpoints unchecked too.
+    assert plan.every_n_layers == 2 and plan.unchecked_layers == (0,)
+    assert flags == [index % 2 == 0 and index != 0 for index in range(LAYERS)]
     # Steps 1-2 fully checkpointed, step 3 at the plan and under its prediction.
-    assert trace[1][0] < trace[2][0] <= predict_peak(reading, LOOP_CALLS, 2) <= target
+    assert trace[1][0] < trace[2][0] <= predict_peak(reading, LOOP_CALLS, 2, (0,)) <= target
 
 
 @pytest.mark.parametrize(("rows", "tokens", "expected"), [(1, SEQ, CHECKPOINTING_OFF), (1, 2 * SEQ, 1), (2, SEQ, 1)])

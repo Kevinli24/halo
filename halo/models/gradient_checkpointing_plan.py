@@ -75,6 +75,8 @@ class GradientCheckpointingPlan:
     fingerprint: dict[str, Any]
     finished: bool = False
     version: int = RUN_PLAN_VERSION
+    # Layers the policy would checkpoint and the plan's fill left unchecked (:func:`fill_policy`).
+    unchecked_layers: tuple[int, ...] = ()
 
 
 def refusal_reasons(ctx: PlanContext) -> list[str]:
@@ -125,20 +127,25 @@ def reject_unplannable_run(ctx: PlanContext) -> None:
         )
 
 
-def checkpoints_layer(index: int, every_n_layers: int) -> bool:
+def checkpoints_layer(index: int, every_n_layers: int, unchecked_layers: tuple[int, ...] = ()) -> bool:
     """transformers' ``index % k == 0`` rule for a positive policy. A negative one is its complement, every layer but
-    those of ``index % -k == 0``, which fills the steps between every second layer and every layer; 0 is off."""
+    those of ``index % -k == 0``, which fills the steps between every second layer and every layer; 0 is off. A layer
+    in ``unchecked_layers`` is checkpointed under no policy."""
+    if index in unchecked_layers:
+        return False
     if every_n_layers > 0:
         return index % every_n_layers == 0
     return every_n_layers < 0 and index % -every_n_layers != 0
 
 
-def checkpointed_layer_count(num_layers: int, every_n_layers: int) -> int:
+def checkpointed_layer_count(num_layers: int, every_n_layers: int, unchecked_layers: tuple[int, ...] = ()) -> int:
     """The layers a policy checkpoints (:func:`checkpoints_layer`); 0 for off."""
-    return sum(checkpoints_layer(index, every_n_layers) for index in range(num_layers))
+    return sum(checkpoints_layer(index, every_n_layers, unchecked_layers) for index in range(num_layers))
 
 
-def unchecked_bytes(step: StepMemory, layer_calls: tuple[int, ...], every_n_layers: int) -> int:
+def unchecked_bytes(
+    step: StepMemory, layer_calls: tuple[int, ...], every_n_layers: int, unchecked_layers: tuple[int, ...] = ()
+) -> int:
     """What the layers a policy leaves unchecked hold more than their checkpoints did: for each of their calls, a
     looped layer's every pass, that pass's recompute less the checkpoint's input."""
     passes = step.pass_recompute_bytes
@@ -147,16 +154,20 @@ def unchecked_bytes(step: StepMemory, layer_calls: tuple[int, ...], every_n_laye
         for index in range(max(layer_calls, default=0))
     ]
     return sum(
-        sum(held[:calls]) for index, calls in enumerate(layer_calls) if not checkpoints_layer(index, every_n_layers)
+        sum(held[:calls])
+        for index, calls in enumerate(layer_calls)
+        if not checkpoints_layer(index, every_n_layers, unchecked_layers)
     )
 
 
-def predict_peak(step: StepMemory, layer_calls: tuple[int, ...], every_n_layers: int) -> int:
+def predict_peak(
+    step: StepMemory, layer_calls: tuple[int, ...], every_n_layers: int, unchecked_layers: tuple[int, ...] = ()
+) -> int:
     """A layer call that stops being checkpointed holds its recompute less its checkpoint's input more through the
     forward and the backward (:func:`unchecked_bytes`), and with no layer checkpointed the backward loses its
     recompute; the optimizer phase, after the activations are freed, is the same under every policy."""
-    checkpointed = checkpointed_layer_count(len(layer_calls), every_n_layers)
-    extra = unchecked_bytes(step, layer_calls, every_n_layers)
+    checkpointed = checkpointed_layer_count(len(layer_calls), every_n_layers, unchecked_layers)
+    extra = unchecked_bytes(step, layer_calls, every_n_layers, unchecked_layers)
     head_phase = step.head_phase_peak + extra
     backward = step.backward_peak + extra - (step.layer_recompute_bytes if checkpointed == 0 else 0)
     return max(head_phase, backward, step.peak)
@@ -192,6 +203,34 @@ def resolve_policy(
         if predicted <= budget_bytes or k == 1:
             return k, predicted
     raise AssertionError("unreachable: full checkpointing is always a candidate")
+
+
+def fill_policy(
+    step: StepMemory, layer_calls: tuple[int, ...], budget_bytes: int, floor_index: int = 0
+) -> tuple[int, tuple[int, ...], int]:
+    """:func:`resolve_policy` with the rest of the budget spent. A ladder step moves whole layers by position, so it
+    strands what its next step overshoots, most on a looped decoder, whose layers hold one or three calls. On every
+    step that fits, more layers stay unchecked, those of the fewest calls first, each while the prediction still
+    fits; the step that ends with the fewest calls in recompute wins, the lighter one on a tie. Returns the step, the
+    layers unchecked on top of it and the prediction. A floored run takes its ladder step alone, so a restart after
+    an unfinished plan never fills back to the peak that plan had."""
+    by_calls = sorted(range(len(layer_calls)), key=lambda index: (layer_calls[index], index))
+    best = None
+    for k in () if floor_index else candidate_policies(len(layer_calls)):
+        if predict_peak(step, layer_calls, k) > budget_bytes:
+            continue
+        unchecked: tuple[int, ...] = ()
+        for index in by_calls:
+            more = (*unchecked, index)
+            if checkpoints_layer(index, k) and predict_peak(step, layer_calls, k, more) <= budget_bytes:
+                unchecked = more
+        recomputed = sum(calls for index, calls in enumerate(layer_calls) if checkpoints_layer(index, k, unchecked))
+        if best is None or recomputed < best[0]:
+            best = (recomputed, k, unchecked, predict_peak(step, layer_calls, k, unchecked))
+    if best is None:
+        k, predicted = resolve_policy(step, layer_calls, budget_bytes, floor_index)
+        return k, (), predicted
+    return best[1:]
 
 
 def fingerprint_mismatches(saved: dict[str, Any], live: dict[str, Any]) -> list[str]:
@@ -241,7 +280,9 @@ def plan_layer_calls(model: torch.nn.Module) -> tuple[int, ...]:
     return (1,) * num_layers
 
 
-def apply_checkpointing_policy(model: torch.nn.Module, every_n_layers: int) -> int:
+def apply_checkpointing_policy(
+    model: torch.nn.Module, every_n_layers: int, unchecked_layers: tuple[int, ...] = ()
+) -> int:
     """Only the flags move, as ``gradient_checkpointing_disable``/``enable`` would replace the installed scoped
     checkpoint function. Returns the count checkpointed."""
     layers = plan_layers(model)
@@ -250,5 +291,5 @@ def apply_checkpointing_policy(model: torch.nn.Module, every_n_layers: int) -> i
             f"{type(model).__name__} has no text decoder GradientCheckpointingLayer to set a policy on."
         )
     for index, layer in enumerate(layers):
-        layer.gradient_checkpointing = checkpoints_layer(index, every_n_layers)
+        layer.gradient_checkpointing = checkpoints_layer(index, every_n_layers, unchecked_layers)
     return sum(layer.gradient_checkpointing for layer in layers)

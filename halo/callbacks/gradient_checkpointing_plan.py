@@ -28,13 +28,13 @@ from halo.models.gradient_checkpointing_plan import (
     StepMemory,
     apply_checkpointing_policy,
     candidate_policies,
+    fill_policy,
     fingerprint_mismatches,
     plan_budget_bytes,
     plan_layer_calls,
     plan_layers,
     recompute_floor_index,
     reject_unplannable_run,
-    resolve_policy,
 )
 from halo.runtime.consensus import (
     DeferredRankFailure,
@@ -351,17 +351,19 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
         # COLLECTIVE: unpacked rows relax only when every rank measured its largest micro-batch.
         shape = self.context.full_step_shape
         if shape is None or rank_min([int(probe.ran_only(shape))])[0]:
-            every_n, predicted = resolve_policy(world, self.context.layer_calls, budget, self.floor_index)
+            every_n, unchecked, predicted = fill_policy(world, self.context.layer_calls, budget, self.floor_index)
         else:
-            every_n, predicted = 1, world.peak
+            every_n, unchecked, predicted = 1, (), world.peak
             if is_global_main_process():
                 logger.warning(
                     f"Checkpointing plan: step {state.global_step} did not train {shape[0]} rows of {shape[1]} tokens "
                     "in every micro-batch, so a later step can be larger and every layer stays checkpointed."
                 )
-        self.plan = GradientCheckpointingPlan(every_n_layers=every_n, fingerprint=self.context.fingerprint)
+        self.plan = GradientCheckpointingPlan(
+            every_n_layers=every_n, fingerprint=self.context.fingerprint, unchecked_layers=unchecked
+        )
         agree_plan(self.plan)
-        apply_checkpointing_policy(model, every_n)
+        apply_checkpointing_policy(model, every_n, unchecked)
         save_gradient_checkpointing_plan(args.output_dir, self.plan)
         if is_global_main_process():
             gib = 2**30
@@ -370,13 +372,14 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
                 if self.floor_index
                 else ""
             )
+            filled = f" with layers {list(unchecked)} unchecked too" if unchecked else ""
             by_pass = (
                 f", by pass {' / '.join(f'{held / gib:.3f}' for held in world.pass_recompute_bytes)}"
                 if len(world.pass_recompute_bytes) > 1
                 else ""
             )
             logger.info(
-                f"Checkpointing plan at step {state.global_step}: every_n_layers={every_n} (0 = off, -k = every layer but each k-th{floor}), "
+                f"Checkpointing plan at step {state.global_step}: every_n_layers={every_n} (0 = off, -k = every layer but each k-th{floor}){filled}, "
                 f"predicted peak {predicted / gib:.2f} GiB allocated against a {budget / gib:.2f} GiB budget (fully "
                 f"checkpointed: peak {world.peak / gib:.2f} GiB, reserved {world.reserved_peak / gib:.2f} GiB, one "
                 f"layer's activations {world.layer_recompute_bytes / gib:.3f} GiB{by_pass})."
