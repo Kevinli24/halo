@@ -135,6 +135,21 @@ The effective-batch formula is unchanged by LoRA — see
 Ready configs: `examples/sft/qwen3/qwen3-4b-ultrachat-lora.yaml` (and its `-qlora` counterpart, which adds
 `load_in_4bit: true` and `use_bnb_nested_quant: true` over TRL's default `bnb_4bit_quant_type: nf4`).
 
+### The plain LoRA projection
+
+`build_peft_config` installs Halo's forward on PEFT's LoRA `Linear` (`halo/models/lora_linear.py`), whoever wraps the
+model afterwards. For one active adapter with `lora_dropout: 0.0` on a plain `nn.Linear` it computes
+`base(x) + scaling * B(A(x))` in three matmuls, the last an in-place `addmm`, where PEFT's forward runs the base, the
+dropout and the two adapter projections as module calls, then scales and adds. Every other case (dropout, which
+TRL's 0.05 default is too, DoRA and other variants, several adapters, a hooked projection, autocast, mixed dtypes)
+runs PEFT's forward and logs why, once, on rank 0. A merged or a disabled adapter logs nothing. Gradients match
+PEFT's, and a bf16 output rounds once where PEFT's rounds three times (`tests/cpu/models/test_lora_linear_forward.py`).
+
+On Inkling-2-Mini with LoRA r16 on the attention projections (120 modules) on one H200, a step takes 1.1% to 1.3% less
+than under PEFT's forward: 2,411 and 2,416 ms against 2,440 and 2,442 ms at 16,384 tokens, 2,003 and 2,004 ms against
+2,030 and 2,030 ms at 16 rows of 1,024, and 2,784 and 2,782 ms against 2,817 and 2,819 ms at 5 rows of 4,096 (median of
+11 steps a launch, two launches a side). Peak memory is the same.
+
 ## MoE models — expert targets and full-trained modules
 
 MoE experts are fused `nn.Parameter` tensors (`GptOssExperts.gate_up_proj` / `down_proj`, and the

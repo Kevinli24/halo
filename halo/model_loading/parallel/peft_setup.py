@@ -26,6 +26,7 @@ from halo.model_loading.parallel.freeze_patterns import freeze_parameters_by_pat
 from halo.model_loading.parallel.model_source import fetch_checkpoint_config
 from halo.models.attention.gpt_oss_sinks import SinksPolicy, stamped_sinks_policy
 from halo.models.introspection.param_roles import EMBEDDING_HEAD_MARKERS, is_normalization_module
+from halo.models.lora_linear import apply_lean_lora_linear
 from halo.models.moe.config_fields import has_routed_experts
 from halo.models.moe.expert_lora_spec import ExpertLoraSpec, expert_target_projections
 from halo.models.peft_adapters import adapted_tied_embeddings
@@ -299,6 +300,9 @@ def build_peft_config(model: torch.nn.Module, model_config: ModelArguments) -> o
     ]:
         model_config.lora_target_modules = INCLUDE_LINEAR_LAYERS_SHORTHAND
     peft_config = get_peft_config(model_config)
+    if peft_config is not None:
+        # Here and not at the wrap: the SFT script hands the config to the trainer, which wraps the model itself.
+        apply_lean_lora_linear()
     if peft_config is not None and getattr(peft_config, "target_modules", None):
         reject_lora_targets_hidden_by_cp(model, peft_config)
         matched = lora_target_paths(model, peft_config)
