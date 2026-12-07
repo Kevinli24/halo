@@ -29,13 +29,15 @@ def grouped_mm_grads(mat_a, mat_b, grad_output, offs, needs_a: bool, needs_b: bo
 
 class _GroupedMMFunction(Function):
     """``aten::_grouped_mm`` registers no autocast kernel, so the output carries ``mat_a``'s dtype even
-    inside the expert compute's ``autocast`` scope, and ``backward`` hands ``grad_output`` on uncast."""
+    inside the expert compute's ``autocast`` scope, and ``backward`` hands ``grad_output`` on uncast. Each operand is
+    kept only for the other's gradient, so frozen experts hold none of their inputs up to the backward pass."""
 
     @staticmethod
     def forward(ctx, mat_a, mat_b, offs):
         if offs is not None:
             offs = offs.to(torch.int32)
-        ctx.save_for_backward(mat_a, mat_b, offs)
+        needs_a, needs_b = ctx.needs_input_grad[0], ctx.needs_input_grad[1]
+        ctx.save_for_backward(mat_a if needs_b else None, mat_b if needs_a else None, offs)
         return F.grouped_mm(mat_a, mat_b, offs=offs)
 
     @staticmethod

@@ -120,6 +120,8 @@ The bf16 primitive `grouped_mm()` in `halo/kernels/grouped_mm.py`, where `expert
 
 A zero-row gradient takes a fresh `torch.empty` instead of `.contiguous()`: at `M == 0` the copy is a no-op that keeps the `[0, 0]` strides the kernel still validates. EP reaches it whenever a rank is routed zero tokens.
 
+The primitive keeps each operand only for the other's gradient, so frozen experts (LoRA on other modules) hold none of their inputs up to the backward pass. On Inkling-2-Mini with attention LoRA those inputs were 10.1 of the 61.8 GiB an unchecked 4,096-token step saved for its backward (one H200).
+
 ### Tile selection
 
 On compute capability 9.x and 10.x, torch's bf16 grouped GEMM runs a CUTLASS kernel per operand layout at one of two tiles (`<pytorch>/aten/src/ATen/native/cuda/GroupMM.cu`); the forward, the input gradient and the weight gradient each have their own kernel. It takes the small tile where the rows per group or the output width is 128 or fewer, and the large one past both. On SM10x those are a 1-SM 128×256 tile and a 2-SM 256×256 one, on SM90 a ping-pong 64×128 and a cooperative 128×256.

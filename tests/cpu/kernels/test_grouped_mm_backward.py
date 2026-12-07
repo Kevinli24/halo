@@ -46,5 +46,24 @@ def test_int64_offsets_are_normalized_and_grads_keep_input_dtype():
     assert mat_b.grad is not None and mat_b.grad.dtype == torch.bfloat16
 
 
+@pytest.mark.parametrize("frozen", ["weight", "input"])
+def test_a_frozen_operand_keeps_the_other_out_of_the_graph(frozen):
+    """The input is read only for the weight's gradient and the weight only for the input's, so a frozen expert's
+    input is not held up to the backward pass, and the gradient that is left equals the one of both trained."""
+    mat_a, mat_b, offs = _inputs()
+    grouped_mm(mat_a, mat_b, offs=offs).float().sum().backward()
+    expected = {"weight": mat_a.grad.clone(), "input": mat_b.grad.clone()}[frozen]
+
+    mat_a, mat_b, offs = _inputs()
+    (mat_b if frozen == "weight" else mat_a).requires_grad_(False)
+    out = grouped_mm(mat_a, mat_b, offs=offs)
+    kept_a, kept_b, _ = out.grad_fn.saved_tensors
+    assert (kept_a is None, kept_b is None) == ((True, False) if frozen == "weight" else (False, True))
+    out.float().sum().backward()
+    trained = mat_a if frozen == "weight" else mat_b
+    assert torch.equal(trained.grad, expected)
+    assert (mat_b if frozen == "weight" else mat_a).grad is None
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
