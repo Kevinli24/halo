@@ -50,8 +50,11 @@ def _warm_message_gate(device, hidden: int, down_dtype, forget_dtype, message_dt
     (gate_input.sum().float() + gate_combine(*logits, hidden_states, message).sum()).backward()
 
 
-def _warm_sigmoid_gate(device, dtype, gate_dtype) -> None:
-    sigmoid_gate(_zeros(device, dtype, 1, 1), _zeros(device, gate_dtype, 1, 1)).sum().backward()
+def _warm_sigmoid_gate(device, dtype, gate_dtype, width: int) -> None:
+    # The kernel keys a binary on an element count that is a multiple of 16: one row of the layer's width, and 16
+    # rows for a width that is no such multiple.
+    for rows in (1, 16):
+        sigmoid_gate(_zeros(device, dtype, rows, width), _zeros(device, gate_dtype, rows, width)).sum().backward()
 
 
 def _warm_l2_clip(device, dtype, scale_dtype, width: int, positioned: bool) -> None:
@@ -127,7 +130,8 @@ def _layer_layouts(layer: nn.Module) -> set[tuple]:
             positioned = isinstance(module, _classes("LogScaledL2Clip"))
             layouts.add((_warm_l2_clip, device, dtype, module.scale.dtype, module.scale.shape[-1], positioned))
         elif isinstance(module, _classes("GatedOutputProjection")):
-            layouts.add((_warm_sigmoid_gate, device, dtype, module.gate_proj.weight.dtype))
+            gate_weight = module.gate_proj.weight
+            layouts.add((_warm_sigmoid_gate, device, dtype, gate_weight.dtype, gate_weight.shape[0]))
         elif isinstance(module, inkling2_loop_modeling.Inkling2LoopMessageGate):
             dtypes = (m.weight.dtype for m in (module.down_proj, module.forget_gate_proj, module.message_gate_proj))
             layouts.add((_warm_message_gate, device, module.forget_gate_proj.weight.shape[0], *dtypes))
