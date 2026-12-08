@@ -133,11 +133,26 @@ def fused_chunk_mem_const(hidden_states: torch.Tensor) -> int:
     return max(1, LOGIT_CHUNK_ELEMENTS // max(hidden_states.numel(), 1))
 
 
+def supervised_rows(labels, shift_labels, ignore_index: int) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """The flat positions whose shifted label carries a loss, and those labels, for the fused loss to project alone: a
+    completions-only batch leaves the prompt's rows unlabeled, and each would still cost a head GEMM forward and
+    backward. The count is read back, so this runs before the backbone, while the launch queue is empty. ``None``
+    where every row carries a loss or none does."""
+    if shift_labels is None:
+        shift_labels = F.pad(labels, (0, 1), value=ignore_index)[..., 1:]
+    flat_labels = shift_labels.reshape(-1)
+    rows = (flat_labels != ignore_index).nonzero().squeeze(-1)
+    if rows.numel() in (0, flat_labels.numel()):
+        return None
+    return rows, flat_labels[rows]
+
+
 def _fused_causal_lm_loss(
-    model: nn.Module, transform, hidden_states: torch.Tensor, labels, shift_labels, kwargs: dict
+    model: nn.Module, transform, hidden_states: torch.Tensor, labels, shift_labels, kwargs: dict, supervised=None
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """The fused loss and token accuracy over the kept hidden states: the logit scale folded onto them, the softcap in
-    the cross-entropy kernel, a vocabulary cut as the head's first rows."""
+    the cross-entropy kernel, a vocabulary cut as the head's first rows. ``supervised`` (:func:`supervised_rows`)
+    narrows the hidden states to the rows that carry a loss, which leaves the loss and each gradient as they were."""
     if getattr(model.lm_head, "bias", None) is not None:
         raise ValueError(
             f"Liger fused_linear_cross_entropy computes logits from lm_head.weight alone, but "
@@ -148,6 +163,12 @@ def _fused_causal_lm_loss(
     # LigerForCausalLMLoss applies the shift, the `num_items_in_batch` normalisation matching ForCausalLMLoss (a mean
     # would normalise per-rank, scaling the loss by world_size), and the token accuracy TRL reads under
     # use_liger_kernel.
+    if supervised is not None:
+        rows, shift_labels = supervised
+        hidden_states = hidden_states.reshape(-1, hidden_states.shape[-1]).index_select(
+            0, rows.to(hidden_states.device)
+        )
+        labels = None
     fused_hidden_states = transform.scale_hidden(hidden_states)
     if transform.logit_scale is not None:
         fused_hidden_states = fused_hidden_states * transform.logit_scale
@@ -200,6 +221,10 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
         if router_logits_flag is not None:
             kwargs["output_router_logits"] = router_logits_flag
 
+        supervised = None
+        if skip_logits and isinstance(logits_to_keep, int) and logits_to_keep == 0:
+            supervised = supervised_rows(labels, shift_labels, kwargs.get("ignore_index", LABEL_IGNORE_INDEX))
+
         cache_name = resolve_cache_name(self.model.forward)
         outputs = self.model(
             input_ids=input_ids,
@@ -216,7 +241,7 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
         logits = loss = token_accuracy = None
         if skip_logits:
             loss, token_accuracy = _fused_causal_lm_loss(
-                self, transform, kept_hidden_states, labels, shift_labels, kwargs
+                self, transform, kept_hidden_states, labels, shift_labels, kwargs, supervised
             )
         else:
             logits = self.lm_head(transform.scale_hidden(kept_hidden_states))

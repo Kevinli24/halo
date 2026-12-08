@@ -56,6 +56,10 @@ def _tiny_fused_model(family: str, monkeypatch, **overrides):
     return model
 
 
+# Of ``_batch``'s 2 x 12 positions, those whose next token carries a label.
+_SUPERVISED_ROWS = 2 * 9
+
+
 def _batch(model) -> tuple[torch.Tensor, torch.Tensor]:
     generator = torch.Generator().manual_seed(1)
     input_ids = torch.randint(0, model.config.vocab_size, (2, 12), generator=generator)
@@ -168,10 +172,43 @@ def test_the_fused_loss_sizes_its_chunks_by_the_logits_budget(monkeypatch):
     input_ids, labels = _batch(model)
     with torch.no_grad():
         model(input_ids=input_ids, labels=labels)
-    rows_by_hidden = input_ids.numel() * model.config.hidden_size
+    rows_by_hidden = _SUPERVISED_ROWS * model.config.hidden_size
     assert seen == [LOGIT_CHUNK_ELEMENTS // rows_by_hidden]
     # Inkling-2-Mini's head at 8,192 tokens: 8 chunks of 1,024 rows, where Liger's default runs 64 of 128.
     assert cross_entropy.fused_chunk_mem_const(torch.empty(8192, 2304, device="meta")) == 7
+
+
+def test_the_fused_loss_projects_the_supervised_rows_alone(monkeypatch):
+    """A completions-only batch leaves the prompt's rows unlabeled. The fused forward hands Liger the rows that carry
+    a loss and no others, and the loss and every gradient stay those of the whole projection."""
+    model = _tiny_fused_model("glm4_moe_lite", monkeypatch)
+    seen = []
+
+    def recording_loss(hidden_states, *args, labels, shift_labels, **kwargs):
+        seen.append((tuple(hidden_states.shape[:-1]), labels, shift_labels.tolist()))
+        return _torch_fused_loss(hidden_states, *args, labels=labels, shift_labels=shift_labels, **kwargs)
+
+    monkeypatch.setattr(cross_entropy, "LigerForCausalLMLoss", recording_loss)
+    input_ids, labels = _batch(model)
+    params = [param for param in model.parameters() if param.requires_grad]
+    fused = model(input_ids=input_ids, labels=labels)
+    fused_grads = torch.autograd.grad(fused.loss, params, allow_unused=True)
+    unfused = model(input_ids=input_ids, labels=labels, skip_logits=False)
+    unfused_grads = torch.autograd.grad(unfused.loss, params, allow_unused=True)
+    # Position i scores label i + 1: the three unlabeled tokens leave two positions a row without a loss, the shift a
+    # third.
+    assert seen == [((_SUPERVISED_ROWS,), None, labels[:, 3:].flatten().tolist())]
+    torch.testing.assert_close(fused.loss, unfused.loss)
+    for fused_grad, unfused_grad in zip(fused_grads, unfused_grads, strict=True):
+        assert (fused_grad is None) == (unfused_grad is None)
+        if fused_grad is not None:
+            torch.testing.assert_close(fused_grad, unfused_grad, rtol=1e-4, atol=1e-6)
+
+    shift_labels = torch.arange(6).view(2, 3)
+    assert cross_entropy.supervised_rows(None, shift_labels, -100) is None, "every row carries a loss"
+    assert cross_entropy.supervised_rows(None, torch.full((2, 3), -100), -100) is None, "no row carries a loss"
+    rows, kept = cross_entropy.supervised_rows(torch.tensor([[7, -100, 5, 9]]), None, -100)
+    assert rows.tolist() == [1, 2] and kept.tolist() == [5, 9]
 
 
 @pytest.mark.parametrize("packed", [False, True], ids=["plain", "packed"])

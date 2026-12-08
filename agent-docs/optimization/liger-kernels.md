@@ -119,6 +119,16 @@ bandwidth (320 to 800 ms from 1,024 to 8,192 tokens on an RTX 5070 Ti Laptop GPU
 (`_fused_causal_lm_loss`, `fused_head_ce_sum`) pass Liger's `chunk_mem_const` so that a chunk holds about
 `LOGIT_CHUNK_ELEMENTS` (2^27) logits (`fused_chunk_mem_const`): eight chunks of 1,024 rows for Mini at 8,192 tokens.
 
+**Supervised rows.** A completions-only batch leaves the prompt's positions without a label, and the fused loss would
+still run their head GEMM forward and backward. `supervised_rows` picks the positions whose shifted label carries a
+loss before the backbone runs (it reads their count back, and the launch queue is empty there), and
+`_fused_causal_lm_loss` projects those rows alone. The loss and each row's gradient are those of the whole projection:
+on an H200 at Mini's head they match bit for bit, except that the rows of a short last chunk can differ in their last
+bits, since cuBLAS picks its kernel by shape. With 74% of 8,192 rows labeled, Mini's frozen head takes 53.4 ms forward
+and backward on an H200 against 67.4 ms over every row. On the Mini LoRA reference row, where 74 to 80% of positions
+carry a label, a step on one H200 fell from 2,725.0 to 2,685.0 ms at 4,096 x 5, from 1,983.7 to 1,951.0 ms at
+1,024 x 16 and from 2,389.2 to 2,374.7 ms at 16,384 x 1.
+
 Inkling 2 and Inkling-2-Mini declare both of their heads, the text tower's and the composite's
 (`Inkling2ForConditionalGeneration`, `Inkling2LoopForConditionalGeneration`, the classes their releases load as), each
 softcapped at 30 over the 200,058 unpadded columns, and the fused loss is their default. Forward and backward with the
