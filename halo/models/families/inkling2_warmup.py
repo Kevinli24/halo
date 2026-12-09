@@ -68,10 +68,10 @@ def _warm_l2_clip(device, dtype, scale_dtype, width: int, positioned: bool) -> N
 
 
 def _warm_short_convolution(
-    device, dtype, weight_dtype, dynamic_dtype, width: int, taps: int, norm: int, head: int | None
+    device, dtype, weight_dtype, dynamic_dtype, width: int, taps: int, norm: int, head: int | None, out_dtype=None
 ) -> None:
     """With and without document positions and a padding mask, which a packed or a padded step brings, on a trained and
-    on a frozen weight, which an adapter decides after the load."""
+    on a frozen weight, which an adapter decides after the load. ``out_dtype`` is the dtype a layer has it write."""
     states = _zeros(device, dtype, 1, taps, width)
     if not supports_short_convolution(states, norm, head, dynamic_dtype is not None):
         return
@@ -80,7 +80,7 @@ def _warm_short_convolution(
         positions = torch.zeros(1, taps, dtype=torch.long, device=device) if positioned else None
         mask = torch.ones(1, taps, device=device) if masked else None
         weight = _zeros(device, weight_dtype, width, taps, trained=trained)
-        short_convolution(states, weight, positions, mask, norm, 1.0, head, dynamic).sum().backward()
+        short_convolution(states, weight, positions, mask, norm, 1.0, head, dynamic, out_dtype).sum().backward()
 
 
 def _layer_layouts(layer: nn.Module) -> set[tuple]:
@@ -113,6 +113,8 @@ def _layer_layouts(layer: nn.Module) -> set[tuple]:
                 layouts.add((_warm_l2_clip, device, dtype, None, module.head_dim, False))
         elif isinstance(module, static) and module.conv1d.bias is None:
             weight = module.conv1d.weight
+            # The layer's own two write fp32 for its residual (``_decoder_layer_forward``).
+            layer_level = module in (layer.post_attention_convolution, layer.post_mlp_convolution)
             layouts.add(
                 (
                     _warm_short_convolution,
@@ -124,6 +126,7 @@ def _layer_layouts(layer: nn.Module) -> set[tuple]:
                     module.conv_kernel_size,
                     NORM_NONE,
                     None,
+                    torch.float32 if layer_level else None,
                 )
             )
         elif isinstance(module, (*_classes("ScaledL2Clip"), *_classes("LogScaledL2Clip"))):

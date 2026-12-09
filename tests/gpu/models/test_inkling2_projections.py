@@ -4,7 +4,8 @@
 further from the same
 function in fp64 than torch's bf16 arithmetic does, with each norm, a packed row's document positions and a padding
 mask; the tiny Inkling 2 and Inkling-2-Mini (fp32) give the unfused path's logits and parameter gradients on a
-left-padded batch and on a packed row; and at Mini's width, 8,192 tokens, the convolution, the key projections (static
+left-padded batch and on a packed row; an fp32 output on bf16 inputs holds the bf16 output's values and gives its
+gradients bit for bit, in the kernel and through a bf16 Inkling-2-Mini whose layers ask for it; and at Mini's width, 8,192 tokens, the convolution, the key projections (static
 and per-token taps), the query projection and the gated output projection run forward and backward faster."""
 
 import time
@@ -233,6 +234,46 @@ def check_tiny_models_match_unfused() -> None:
             assert grad_gaps[worst] < TOLERANCE, f"{family} {name}: {worst} differs by {grad_gaps[worst]:.2e}"
 
 
+def check_a_wider_output_holds_the_same_values() -> None:
+    """``out_dtype`` fp32 on bf16 inputs, with document positions and a padding mask: the bf16 output's values and,
+    from the same probe, its gradients, bit for bit. Then a bf16 Inkling-2-Mini, whose layers have their own two
+    convolutions write fp32: the logits and parameter gradients of the convolutions writing bf16."""
+    generator = torch.Generator(device=DEV).manual_seed(2)
+    width = 2304
+    positions = _packed_positions(TOKENS)[None].to(DEV)
+    mask = torch.ones(1, TOKENS, device=DEV)
+    mask[0, 100:140] = 0
+    x = torch.randn(1, TOKENS, width, device=DEV, generator=generator).to(torch.bfloat16) * 2
+    weight = torch.randn(width, KERNEL, device=DEV, generator=generator) * 0.5
+    probe = torch.randn(1, TOKENS, width, device=DEV, generator=generator)
+    narrow = _grads(lambda a, w: short_convolution(a, w, positions, mask), [x, weight], probe)
+    wide = _grads(lambda a, w: short_convolution(a, w, positions, mask, out_dtype=torch.float32), [x, weight], probe)
+    assert (narrow[0].dtype, wide[0].dtype) == (torch.bfloat16, torch.float32)
+    for name, n, w in zip(("out", "dx", "dw"), narrow, wide, strict=True):
+        assert torch.equal(n.float(), w.float()), f"the fp32 output's {name} differs from the bf16 output's"
+
+    apply_inkling2_patches()
+    torch.manual_seed(0)
+    model = tiny_family_model(TINY_MOE_FAMILIES["inkling2_loop_text"])
+    excite_messages(model)
+    model.to(DEV, torch.bfloat16)
+    ids = torch.randint(3, model.config.vocab_size, (2, 48), device=DEV, generator=generator)
+    asked = []
+
+    def writes_bf16(*args, out_dtype=None, **kwargs):
+        asked.append(out_dtype)
+        return short_convolution(*args, **kwargs)
+
+    wide_logits, wide_grads = _forward_backward(model, ids, True)
+    with mock.patch.object(inkling2, "short_convolution", writes_bf16):
+        narrow_logits, narrow_grads = _forward_backward(model, ids, True)
+    assert torch.float32 in asked, "premise: no layer asked its convolutions for fp32"
+    assert torch.equal(wide_logits, narrow_logits), "the logits differ"
+    differing = [key for key in narrow_grads if not torch.equal(wide_grads[key], narrow_grads[key])]
+    log(f"  fp32 output: {len(narrow_grads)} parameter gradients, {asked.count(torch.float32)} fp32 calls")
+    assert not differing, f"gradients differ: {differing[:4]}"
+
+
 def _timed(fn) -> float:
     for _ in range(3):
         fn()
@@ -292,6 +333,7 @@ def run(ctx) -> dict:
     checks: dict[str, bool] = {}
     record_check(checks, "kernels_against_fp64", check_kernels_against_fp64)
     record_check(checks, "tiny_models_match_unfused", check_tiny_models_match_unfused)
+    record_check(checks, "a_wider_output_holds_the_same_values", check_a_wider_output_holds_the_same_values)
     record_check(checks, "faster", check_faster)
     return {"checks": checks}
 

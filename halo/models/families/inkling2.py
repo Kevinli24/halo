@@ -184,9 +184,11 @@ def _relative_position_bias_forward(upstream):
 
 
 def _decoder_layer_forward(upstream):
-    """Sets what the layer's patched modules read for this call: whether the relative logits stay compact, and on each
-    short convolution the ``position_ids`` of a full-sequence forward (None under a KV cache). Set per layer call, so
-    a gradient-checkpoint recompute, which calls the layer again, sets it too, as does each pass of a looped layer."""
+    """Sets what the layer's patched modules read for this call: whether the relative logits stay compact, on each
+    short convolution the ``position_ids`` of a full-sequence forward (None under a KV cache), and on the layer's own
+    two convolutions that their output goes into its fp32 residual, so the fused kernel writes fp32 and the layer's
+    ``.float()`` and its mixed-dtype sum cast nothing. Set per layer call, so a gradient-checkpoint recompute, which
+    calls the layer again, sets it too, as does each pass of a looped layer."""
 
     @takes_legacy_cache_names
     @functools.wraps(upstream)
@@ -204,11 +206,15 @@ def _decoder_layer_forward(upstream):
         )
         for convolution in convolutions:
             convolution.document_positions = positions
+        for convolution in convolutions[2:]:
+            convolution.feeds_float32_residual = True
         try:
             return upstream(self, *args, **kwargs)
         finally:
             for convolution in convolutions:
                 convolution.document_positions = None
+            for convolution in convolutions[2:]:
+                convolution.feeds_float32_residual = False
 
     return forward
 
@@ -286,7 +292,10 @@ def _fused_convolution(
     positions = convolution.document_positions if taps else None
     if not dynamic:
         weight = convolution.conv1d.weight[:, 0]
-        return short_convolution(hidden_states, weight, positions, conv_mask, norm, param, head_width)
+        out_dtype = torch.float32 if getattr(convolution, "feeds_float32_residual", False) else None
+        return short_convolution(
+            hidden_states, weight, positions, conv_mask, norm, param, head_width, out_dtype=out_dtype
+        )
     # static_weight[lag] weights the token lag back; the kernel takes conv1d's order, the token itself last.
     weight = convolution.static_weight.T.flip(-1)
     per_token = convolution.weight_proj(dynamic_input)

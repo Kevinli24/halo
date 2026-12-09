@@ -1,7 +1,7 @@
 """Inkling 2's short convolution, fused: ``(conv(x * mask) + x) * out_scale``, the causal depthwise convolution plus
 the token itself, its taps static or (the full layers' keys and values) static plus a per-token, per-head weight, then
 optionally a per-head norm (the keys' L2 clip, the values' unweighted RMS norm). One kernel each way, fp32 arithmetic
-rounded once, only the inputs saved for the backward. On a packed row, ``positions`` stops the taps at document starts:
+rounded once to the input's dtype, only the inputs saved for the backward. On a packed row, ``positions`` stops the taps at document starts:
 the tap ``lag`` tokens back is live while ``lag <= position``."""
 
 from __future__ import annotations
@@ -117,7 +117,9 @@ def _fwd(
     y = _conv_at(x_ptr, w_ptr, dyn_ptr, pos_ptr, mask_ptr, b, t, c, h, T, C, H, K, HAS_DYN, HAS_POS, HAS_MASK)
     y = _norm_fwd(y * out_scale, param, BC, NORM)
     row = (b * T + t).to(tl.int64)
-    tl.store(out_ptr + row[:, None] * C + c[None, :], y.to(out_ptr.dtype.element_ty), mask=(t < T)[:, None])
+    # Rounded to the input's dtype whatever dtype the output holds it in.
+    y = y.to(x_ptr.dtype.element_ty).to(out_ptr.dtype.element_ty)
+    tl.store(out_ptr + row[:, None] * C + c[None, :], y, mask=(t < T)[:, None])
 
 
 @triton.jit
@@ -144,9 +146,11 @@ def _grad_at(
     HAS_MASK: tl.constexpr,
     BC: tl.constexpr,
 ):
-    """The gradient at ``conv(x * mask)[t] + x[t]``, zero past the row's end."""
+    """The gradient at ``conv(x * mask)[t] + x[t]``, zero past the row's end. The incoming gradient is rounded to
+    the input's dtype, as the cast of a wider output back to it would round it."""
     row = (b * T + t).to(tl.int64)
-    d = tl.load(dout_ptr + row[:, None] * C + c[None, :], mask=(t < T)[:, None], other=0.0).to(tl.float32)
+    d = tl.load(dout_ptr + row[:, None] * C + c[None, :], mask=(t < T)[:, None], other=0.0)
+    d = d.to(x_ptr.dtype.element_ty).to(tl.float32)
     if NORM != 0:
         y = _conv_at(x_ptr, w_ptr, dyn_ptr, pos_ptr, mask_ptr, b, t, c, h, T, C, H, K, HAS_DYN, HAS_POS, HAS_MASK)
         d = _norm_bwd(y * out_scale, d, param, BC, NORM)
@@ -273,7 +277,7 @@ def _block(norm: int, head_width: int | None, dynamic: bool) -> int | None:
 
 class _ShortConvolution(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, weight, dynamic, positions, mask, norm, param, head_width):
+    def forward(ctx, x, weight, dynamic, positions, mask, norm, param, head_width, out_dtype):
         batch, length, width = x.shape
         x, weight = x.contiguous(), weight.contiguous()
         block = _block(norm, head_width, dynamic is not None)
@@ -290,7 +294,7 @@ class _ShortConvolution(torch.autograd.Function):
         }
         scale = ((2 if dynamic is not None else 1) * kernel + 1) ** -0.5
         args = (length, width, width // block, scale, param)
-        out = torch.empty_like(x)
+        out = torch.empty_like(x, dtype=out_dtype)
         grid = (triton.cdiv(length, _TOKENS_FWD), width // block, batch)
         _fwd[grid](x, weight, dyn, pos, mask_f, out, *args, **flags, BT=_TOKENS_FWD, BC=block, num_warps=4)
         ctx.save_for_backward(x, weight, dyn, pos, mask_f)
@@ -326,7 +330,7 @@ class _ShortConvolution(torch.autograd.Function):
             num_warps=4,
         )
         dweight = dw.sum(0).to(weight.dtype) if need_w else None
-        return dx, dweight, ddyn if flags["HAS_DYN"] else None, None, None, None, None, None
+        return dx, dweight, ddyn if flags["HAS_DYN"] else None, None, None, None, None, None, None
 
 
 def supports_short_convolution(
@@ -348,10 +352,13 @@ def short_convolution(
     param: float = 0.0,
     head_width: int | None = None,
     dynamic: torch.Tensor | None = None,
+    out_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
     """``norm((conv(x * mask) + x) * out_scale)`` at ``x``'s dtype. ``x`` is ``[batch, tokens, channels]``, ``weight``
     ``[channels, K]`` (``conv1d.weight[:, 0]``, tap ``K - 1`` on the token itself), ``positions`` and ``mask``
     ``[batch or 1, tokens]``. ``dynamic`` (``[batch, tokens, heads, K]``, tap ``lag`` at index ``lag``) adds a
     per-token tap shared by each ``head_width`` channels, and ``out_scale`` is then ``1 / sqrt(2K + 1)``, else
-    ``1 / sqrt(K + 1)``. ``param`` is the L2 clip's threshold or the RMS norm's eps, applied per ``head_width``."""
-    return _ShortConvolution.apply(x, weight, dynamic, positions, mask, norm, float(param), head_width)
+    ``1 / sqrt(K + 1)``. ``param`` is the L2 clip's threshold or the RMS norm's eps, applied per ``head_width``.
+    ``out_dtype`` returns the same values, rounded to ``x``'s dtype, held in a wider dtype: what a caller that
+    widens the result next would get, without its cast either way."""
+    return _ShortConvolution.apply(x, weight, dynamic, positions, mask, norm, float(param), head_width, out_dtype)

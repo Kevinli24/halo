@@ -9,6 +9,7 @@ import logging
 import torch
 import torch.nn.functional as F
 from peft.tuners.lora.layer import Linear
+from torch.autograd.function import once_differentiable
 
 from halo.log import warn_once
 from halo.models.gradient_checkpointing import patch_layer_forward
@@ -55,10 +56,41 @@ def _lean_projections(layer: Linear, x: torch.Tensor) -> LeanProjections | str |
     return base, lora_a, lora_b, layer.scaling[adapter]
 
 
+class _LoraLinear(torch.autograd.Function):
+    """``x W^T + bias + scaling (x A^T) B^T`` on 2-D ``x`` as one node. Its backward folds the scaling into the two
+    adapter matmuls and the input's two gradients into one ``addmm``, where autograd's own nodes scale each adapter
+    gradient and sum the input's two gradients in three more passes."""
+
+    @staticmethod
+    def forward(ctx, x, weight, bias, a, b, scaling):
+        down = F.linear(x, a)
+        ctx.save_for_backward(x, weight, a, b, down)
+        ctx.scaling = scaling
+        # A fresh 2-D result, so the in-place addmm rewrites no view.
+        return F.linear(x, weight, bias).addmm_(down, b.t(), alpha=scaling)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad):
+        x, weight, a, b, down = ctx.saved_tensors
+        need_x, need_weight, need_bias, need_a, need_b, _ = ctx.needs_input_grad
+        back = grad @ b if need_x or need_a else None
+        return (
+            torch.addmm(grad @ weight, back, a, alpha=ctx.scaling) if need_x else None,
+            grad.t() @ x if need_weight else None,
+            grad.sum(0) if need_bias else None,
+            # At beta 0 the first argument only shapes the result.
+            torch.addmm(a, back.t(), x, beta=0, alpha=ctx.scaling) if need_a else None,
+            torch.addmm(b, grad.t(), down, beta=0, alpha=ctx.scaling) if need_b else None,
+            None,
+        )
+
+
 def _lora_linear_forward(self, x: torch.Tensor, *args, **kwargs) -> torch.Tensor:
-    """``x W^T``, ``x A^T`` and one in-place ``addmm`` that adds ``scaling (x A^T) B^T``. Upstream runs the base,
-    the dropout and the two adapter projections as module calls, then scales the adapter output and adds it: two
-    more passes over the output and several times the host work per call."""
+    """``x W^T``, ``x A^T`` and one in-place ``addmm`` that adds ``scaling (x A^T) B^T``, five matmuls on the way
+    back (``_LoraLinear``). Upstream runs the base, the dropout and the two adapter projections as module calls, then
+    scales the adapter output and adds it: two more passes over the output and several times the host work per
+    call."""
     projections = "arguments beyond the input" if args or kwargs else _lean_projections(self, x)
     if not isinstance(projections, tuple):
         if projections is not None and is_global_main_process():
@@ -67,9 +99,7 @@ def _lora_linear_forward(self, x: torch.Tensor, *args, **kwargs) -> torch.Tensor
         return UPSTREAM_LORA_LINEAR_FORWARD(self, x, *args, **kwargs)
     base, lora_a, lora_b, scaling = projections
     rows = x.reshape(-1, x.shape[-1])
-    # A fresh 2-D result, so the in-place addmm rewrites no view and no tensor a backward reads.
-    result = F.linear(rows, base.weight, base.bias)
-    result.addmm_(F.linear(rows, lora_a.weight), lora_b.weight.t(), alpha=scaling)
+    result = _LoraLinear.apply(rows, base.weight, base.bias, lora_a.weight, lora_b.weight, scaling)
     return result.view(*x.shape[:-1], -1)
 
 

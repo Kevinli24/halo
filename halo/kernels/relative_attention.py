@@ -35,6 +35,7 @@ _DEFAULT = {
 
 # Queries per program of the kernel that reads ``rowsum(dO * O)``.
 _DELTA_ROWS = 64
+_QUERY_STOPS_ATTR = "_relative_attention_query_stops"
 
 # Triton compiles one more binary where an integer argument is 1 or a multiple of 16, and loads a row as whole
 # vectors only where it knows the row starts at such a multiple. The batch, head and row strides of the bias and
@@ -265,6 +266,20 @@ def _last_dim_dense(tensor: torch.Tensor) -> torch.Tensor:
     return tensor if tensor.stride(-1) == 1 else tensor.contiguous()
 
 
+def _query_stops(first: torch.Tensor, block: int) -> torch.Tensor:
+    """Int32 ``[B, key blocks]``: per block of ``block`` keys, the first query whose reach starts past its last key.
+    Kept on ``first``, which the layers of one forward share, so its nine launches run once and not in every layer's
+    backward."""
+    stops = getattr(first, _QUERY_STOPS_ATTR, None)
+    if stops is None or stops[0] != block:
+        B, L = first.shape
+        block_last = (torch.arange(triton.cdiv(L, block), device=first.device) * block + block - 1).clamp(max=L - 1)
+        reach = torch.searchsorted(first.to(torch.int64), block_last.expand(B, -1).contiguous(), right=True)
+        stops = (block, reach.to(torch.int32))
+        setattr(first, _QUERY_STOPS_ATTR, stops)
+    return stops[1]
+
+
 class _RelativeAttention(torch.autograd.Function):
     @staticmethod
     def forward(ctx, q, k, v, rel, first, valid, scale, sinks):
@@ -316,9 +331,7 @@ class _RelativeAttention(torch.autograd.Function):
         drel = torch.zeros_like(rel)
         qk_scale = ctx.scale * _LOG2E
         bn = launches["dkdv"]["BN"]
-        block_last = (torch.arange(triton.cdiv(L, bn), device=q.device) * bn + bn - 1).clamp(max=L - 1)
-        q_stop = torch.searchsorted(first.to(torch.int64), block_last.expand(B, -1).contiguous(), right=True)
-        q_stop = q_stop.to(torch.int32)
+        q_stop = _query_stops(first, bn)
         _bwd_dkdv[(triton.cdiv(L, bn), B * KVH)](
             q, k, v, rel, first, valid, do, lse, delta, dk, dv, q_stop,
             *_strides(q, (0, 1, 2)), *_strides(k, (0, 1, 2)), *_strides(v, (0, 1, 2)), *_strides(rel, (0, 1, 2, 3)),

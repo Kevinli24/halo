@@ -14,6 +14,7 @@ from unittest import mock
 import torch
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 
+from halo.kernels import relative_attention
 from halo.models.attention import inkling2_relative_flex as kernel
 from halo.models.attention.inkling2_relative_flex import (
     INKLING2_RELATIVE_FLEX,
@@ -332,6 +333,44 @@ def check_fused_masks_against_fp64() -> None:
     )
 
 
+def check_layers_share_the_query_stops() -> None:
+    """Three fused calls on one ``position_ids``, as the layers of a forward make them: the backward's per-block
+    query stops are computed in the first and read in the others, and hold, per block of keys, the count of
+    queries whose first key is at or before the block's last."""
+    heads, kv_heads, head_dim, extent, length, window = 6, 2, 128, 200, 700, 256
+    generator = torch.Generator(device=DEV).manual_seed(6)
+    position_ids = torch.cat([torch.arange(n, device=DEV) for n in (300, 212, 188)])[None]
+    padding_mask = torch.ones(1, length, dtype=torch.int64, device=DEV)
+    shapes = ((heads, head_dim), (kv_heads, head_dim), (kv_heads, head_dim), (heads, extent), (heads, 1))
+    with mock.patch.object(torch, "searchsorted", wraps=torch.searchsorted) as searches:
+        for _ in range(3):
+            query, key, value, relative, sinks = (
+                torch.randn(1, h, length, w, device=DEV, generator=generator).bfloat16().requires_grad_()
+                for h, w in shapes
+            )
+            out, _ = inkling2_relative_flex_attention(
+                _Layer(),
+                query,
+                key,
+                value,
+                padding_mask,
+                scaling=head_dim**-0.5,
+                sliding_window=window,
+                position_bias=relative,
+                sinks=sinks,
+                position_ids=position_ids,
+            )
+            out.float().sum().backward()
+            assert torch.isfinite(key.grad).all()
+    assert searches.call_count == 1, f"the query stops were computed {searches.call_count} times"
+    first = kernel._first_keys(position_ids, window, 1, length)
+    bounds = kernel._key_bounds(position_ids, padding_mask, window, 1, length)[0]
+    block, stops = getattr(bounds, relative_attention._QUERY_STOPS_ATTR)
+    last = (torch.arange(-(-length // block), device=DEV) * block + block - 1).clamp(max=length - 1)
+    assert torch.equal(stops, (first[:, :, None] <= last).sum(1).int())
+    assert relative_attention._query_stops(first.clone(), block).equal(stops)
+
+
 @gpu_test_main(exact_world_size=1, prefix="inkling2_relative_flex", partial_state=False)
 def run(ctx) -> dict:
     apply_inkling2_patches()
@@ -347,6 +386,7 @@ def run(ctx) -> dict:
     record_check(checks, "speed_and_memory", check_speed_and_memory)
     record_check(checks, "bf16_against_fp64", check_bf16_against_fp64)
     record_check(checks, "fused_masks_against_fp64", check_fused_masks_against_fp64)
+    record_check(checks, "layers_share_the_query_stops", check_layers_share_the_query_stops)
     return {"checks": checks}
 
 
