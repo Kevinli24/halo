@@ -14,6 +14,10 @@ import triton.language as tl
 # Inkling-2-Mini's 2304). A hidden size off a multiple of the narrowest runs the matmul path.
 _LOAD_WIDTHS = (512, 256, 128)
 BLOCK_RESIDUAL_WIDTH = _LOAD_WIDTHS[-1]
+# One warp per program: a program streams its states one load after another, so more threads only split each load
+# thinner. On an H200, 16,384 positions of Inkling-2-Mini's width over four blocks: one call takes 0.36 ms forward
+# and 0.58 ms backward against 1.04 and 2.44 ms on four warps, and Inkling-2-Small's width gains as well.
+_WARPS = 1
 
 
 def _load_width(hidden: int) -> int:
@@ -250,7 +254,7 @@ class _BlockAttentionResidual(torch.autograd.Function):
                 QP=qp,
                 NBP=nbp,
                 BLOCK_H=_load_width(hidden),
-                num_warps=4,
+                num_warps=_WARPS,
             )
         ctx.save_for_backward(blocks, part, q, rstd, weights)
         ctx.meta = (
@@ -311,7 +315,7 @@ class _BlockAttentionResidual(torch.autograd.Function):
                 QP=qp,
                 NBP=nbp,
                 BLOCK_H=_load_width(hidden),
-                num_warps=4,
+                num_warps=_WARPS,
             )
         dquery = None
         if ctx.needs_input_grad[2] and n_blocks == 0:
@@ -338,7 +342,7 @@ class _BlockAttentionResidual(torch.autograd.Function):
                     NBP=nbp,
                     ROWS=_DQ_ROWS,
                     COLS=dq_cols,
-                    num_warps=4,
+                    num_warps=_WARPS,
                 )
             dquery = parts.sum(0)[:queries].reshape(query_shape).to(query_dtype)
         return dblocks.view(blocks_shape), dpartial.view(*lead, hidden), dquery, None
