@@ -8,7 +8,7 @@ slots, token-less rows and empty dispatch.
 import torch
 
 from halo.kernels import moe_permute
-from halo.kernels.moe_permute import MoEWeightedUnpermute, build_inv_map, gather_reduce_rows
+from halo.kernels.moe_permute import MoEUnpermute, MoEWeightedUnpermute, build_inv_map, gather_reduce_rows
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.numerics import fro_rel_err, max_abs_rel_err
 
@@ -151,6 +151,29 @@ def test_weights_needing_no_grad_keep_no_expert_outputs(dtype):
     )
 
 
+def test_the_plain_unpermute_is_the_weighted_one_at_unit_weights(dtype):
+    """Bit for bit, forward and gradient, keeping only the token index."""
+    generator = torch.Generator(device="cuda").manual_seed(2)
+    n_tokens, top_k, hidden = 129, 8, 1100
+    n_sorted = n_tokens * top_k // 2
+    token_idx, inv_map = _routing(n_tokens, top_k, n_sorted, generator)
+    rows = torch.randn(n_sorted, hidden, generator=generator, device="cuda", dtype=dtype)
+    grad = torch.randn(n_tokens, hidden, generator=generator, device="cuda", dtype=dtype)
+    weighted_rows = rows.clone().requires_grad_(True)
+    weighted = MoEWeightedUnpermute.apply(
+        weighted_rows, torch.ones(n_sorted, device="cuda", dtype=dtype), token_idx, inv_map
+    )
+    weighted.backward(grad)
+    plain_rows = rows.clone().requires_grad_(True)
+    saved = []
+    with torch.autograd.graph.saved_tensors_hooks(lambda t: saved.append(t.shape) or t, lambda t: t):
+        plain = MoEUnpermute.apply(plain_rows, token_idx, inv_map)
+    plain.backward(grad[:, ::1].expand(n_tokens, hidden))
+    assert saved == [token_idx.shape], saved
+    assert torch.equal(plain, weighted)
+    assert torch.equal(plain_rows.grad, weighted_rows.grad)
+
+
 def test_one_compile_serves_every_row_count():
     """The sorted-row count changes every step; its class (1, a multiple of 16, neither) must not select a new
     binary."""
@@ -187,6 +210,11 @@ def run(ctx) -> dict:
             checks,
             f"weights_needing_no_grad_keep_no_expert_outputs[{dtype}]",
             lambda: test_weights_needing_no_grad_keep_no_expert_outputs(dtype),
+        )
+        record_check(
+            checks,
+            f"the_plain_unpermute_is_the_weighted_one_at_unit_weights[{dtype}]",
+            lambda: test_the_plain_unpermute_is_the_weighted_one_at_unit_weights(dtype),
         )
     record_check(checks, "gather_reduce_sums_only_real_rows", test_gather_reduce_sums_only_real_rows)
     record_check(checks, "gather_reduce_takes_a_strided_weight", test_gather_reduce_takes_a_strided_weight)

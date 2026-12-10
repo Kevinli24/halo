@@ -48,3 +48,5 @@ class EPInkling2LoopMoELayer(EPInkling2MoELayer):
 
     HF_MODULE_NAMES = ("Inkling2LoopSparseMoeBlock",)
     FAMILY = INKLING2_LOOP
+    # The experts have no bias. A long sequence's step is bounded by what its unchecked layers keep for the backward.
+    _ROUTING_WEIGHTS_IN_GLU = True

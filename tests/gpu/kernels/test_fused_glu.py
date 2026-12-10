@@ -94,6 +94,40 @@ def test_fused_gate_up_layouts_match_eager(combine, eager_fn, dtype, tol, width)
             assert max_abs_rel_err(gate_up.grad, reference.grad) < tol
 
 
+def test_weighted_packed_glu_matches_eager(combine, eager_fn, dtype, tol, width):
+    """Each row times its weight inside the kernel, against ``eager(gate, up) * weight`` in fp64. The weight's gradient
+    is rebuilt from ``[gate | up]``, one partial sum per column program, so the function keeps nothing of its output;
+    the row counts leave the last row tile part empty."""
+    generator = torch.Generator(device="cuda").manual_seed(width)
+    for n in (1, 333, 4099):
+        base = torch.randn(n, 2 * width, generator=generator, device="cuda", dtype=dtype) * 3
+        weights = torch.rand(n, generator=generator, device="cuda", dtype=dtype) + 0.05
+        grad = torch.randn(n, width, generator=generator, device="cuda", dtype=dtype)
+        reference, reference_weights = base.double().requires_grad_(True), weights.double().requires_grad_(True)
+        expected = eager_fn(*reference.chunk(2, dim=-1)) * reference_weights.unsqueeze(-1)
+        expected.backward(grad.double())
+        gate_up, row_weights = base.clone().requires_grad_(True), weights.clone().requires_grad_(True)
+        saved = []
+        with torch.autograd.graph.saved_tensors_hooks(lambda t: saved.append(t.shape) or t, lambda t: t):
+            out = combine.packed(gate_up, row_weights)
+        out.backward(grad)
+        assert sorted(saved) == sorted([gate_up.shape, row_weights.shape]), saved
+        assert max_abs_rel_err(out, expected) < tol
+        assert max_abs_rel_err(gate_up.grad, reference.grad) < tol
+        assert max_abs_rel_err(row_weights.grad, reference_weights.grad) < tol
+
+
+def test_the_weighted_packed_glu_refuses_other_layouts():
+    combine = GluCombine.silu()
+    for gate_up, weights in ((torch.zeros(2, 3, 8), torch.zeros(2)), (torch.zeros(4, 8), torch.zeros(3))):
+        try:
+            combine.packed(gate_up.cuda(), weights.cuda())
+        except ValueError as error:
+            assert "one weight a row" in str(error)
+        else:
+            raise AssertionError(f"accepted {tuple(gate_up.shape)} with {tuple(weights.shape)}")
+
+
 def test_packed_clamped_glu_is_bit_identical_to_the_separate_halves(combine, dtype, width):
     """The packed clamped form runs the same kernel over ``[gate | up]`` read in place, so forward and gradient match
     bit for bit; a stride off by ``M`` swaps gate and up, which the asymmetric clamps show."""
@@ -322,6 +356,14 @@ def run(ctx) -> dict:
                     f"fused_gate_up_layouts_match_eager[{combine.name}-{dtype}-{width}]",
                     lambda: test_fused_gate_up_layouts_match_eager(combine, eager_fn, dtype, tol, width),
                 )
+                record_check(
+                    checks,
+                    f"weighted_packed_glu_matches_eager[{combine.name}-{dtype}-{width}]",
+                    lambda: test_weighted_packed_glu_matches_eager(combine, eager_fn, dtype, tol, width),
+                )
+    record_check(
+        checks, "the_weighted_packed_glu_refuses_other_layouts", test_the_weighted_packed_glu_refuses_other_layouts
+    )
     for combine in PACKED_CLAMPED:
         for dtype in (torch.float32, torch.bfloat16):
             for width in PACKED_CLAMPED_WIDTHS:

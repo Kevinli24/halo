@@ -16,7 +16,7 @@ from halo.kernels.grouped_mm import GROUPED_MM_SMALL_TILE_DIM
 from halo.kernels.lowp.deepgemm import warm_fp8_wgrad
 from halo.kernels.lowp.frozen_bank import FrozenExpertBank
 from halo.kernels.lowp.spec import LowpSpec
-from halo.kernels.moe_permute import MoEGatherPermute, MoEWeightedUnpermute, warm_permute_kernels
+from halo.kernels.moe_permute import MoEGatherPermute, MoEUnpermute, MoEWeightedUnpermute, warm_permute_kernels
 from halo.kernels.moe_route_sort import RECEIVE_COUNTS_DISAGREE, sort_routing_by_expert, warm_route_sort_kernels
 from halo.models.moe.expert_layout import ExpertLayoutKind
 from halo.runtime.ranks import is_global_main_process
@@ -51,6 +51,8 @@ class EPExpertComputeMixin:
 
     # Fused GLU-combine kernel, derived from the resolved activation by ``_resolve_activation``; None = eager.
     _fused_glu_mul: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None
+    # A family whose expert FFN is linear after the combine (no expert bias) may set this: see ``_weights_in_glu``.
+    _ROUTING_WEIGHTS_IN_GLU = False
 
     def set_lowp_compute(self, lowp: LowpSpec, *, weight_cacheable: bool) -> bool:
         """Set this layer's expert-compute precision from ``lowp``; return whether it applies, False on the
@@ -201,7 +203,10 @@ class EPExpertComputeMixin:
                     offs = torch.arange(1, experts + 1, device=device, dtype=torch.int32) * rows_per_expert
                     expert_ids = torch.arange(rows, device=device) // rows_per_expert
                     with torch.amp.autocast("cuda", dtype=dtype):
-                        out = self._grouped_expert_ffn(tokens, offs, expert_ids, dtype)
+                        if self._weights_in_glu:
+                            out = self._weighted_expert_ffn(tokens, offs, tokens.new_zeros(rows), dtype)
+                        else:
+                            out = self._grouped_expert_ffn(tokens, offs, expert_ids, dtype)
                     torch.autograd.grad(out.sum(), [tokens, *trainable], allow_unused=True)
             if self._lowp is not None and self._lowp.native and self._lowp.backward_precision == "fp8":
                 for _, bank in self._base_expert_named_params():
@@ -242,18 +247,47 @@ class EPExpertComputeMixin:
         *,
         recv_counts: tuple[int, ...] | None,
     ) -> torch.Tensor:
-        """Sort -> :meth:`_grouped_expert_ffn` under autocast -> weighted unpermute. ``F.grouped_mm`` does not autocast,
-        so the FFN casts its weights to ``output_dtype``."""
+        """Sort -> :meth:`_grouped_expert_ffn` under autocast -> weighted unpermute, or with :attr:`_weights_in_glu`
+        the weighted FFN and a plain unpermute. ``F.grouped_mm`` does not autocast, so the FFN casts its weights to
+        ``output_dtype``."""
         sorted_tokens, offs, sorted_token_idx, sorted_weights, sorted_expert_ids, inv_map = (
             self._sort_tokens_for_grouped_mm(tokens, experts, weights, recv_counts=recv_counts)
         )
 
+        sorted_weights = sorted_weights.to(output_dtype)
         with torch.amp.autocast("cuda", dtype=output_dtype):
-            expert_out = self._grouped_expert_ffn(sorted_tokens, offs, sorted_expert_ids, output_dtype)
+            if self._weights_in_glu:
+                expert_out = self._weighted_expert_ffn(sorted_tokens, offs, sorted_weights, output_dtype)
+            else:
+                expert_out = self._grouped_expert_ffn(sorted_tokens, offs, sorted_expert_ids, output_dtype)
 
-        return MoEWeightedUnpermute.apply(
-            expert_out.to(output_dtype).contiguous(), sorted_weights.to(output_dtype), sorted_token_idx, inv_map
+        expert_out = expert_out.to(output_dtype).contiguous()
+        if self._weights_in_glu:
+            return MoEUnpermute.apply(expert_out, sorted_token_idx, inv_map)
+        return MoEWeightedUnpermute.apply(expert_out, sorted_weights, sorted_token_idx, inv_map)
+
+    @property
+    def _weights_in_glu(self) -> bool:
+        """Whether the grouped path scales each sorted row by its routing weight inside the GLU combine and not after
+        the down projection. The weighted unpermute keeps every expert output (``top_k`` hidden-wide rows a token) for
+        the weights' gradient; the combine rebuilds that gradient from the ``[gate | up]`` it keeps anyway. Equal up
+        to rounding where the FFN is linear after the combine, which the family declares; lowp quantizes the down
+        projection's input, so it keeps the weighted unpermute, as do halves stored apart (expert TP) and an eager
+        combine."""
+        return (
+            self._ROUTING_WEIGHTS_IN_GLU
+            and self._lowp is None
+            and self._stores_fused_glu
+            and isinstance(self._fused_glu_mul, GluCombine)
         )
+
+    def _weighted_expert_ffn(
+        self, sorted_tokens: torch.Tensor, offs: torch.Tensor, sorted_weights: torch.Tensor, output_dtype: torch.dtype
+    ) -> torch.Tensor:
+        """:meth:`_grouped_expert_ffn` with each row times its routing weight, taken between the combine and the down
+        projection."""
+        gate_up = self._expert_proj(sorted_tokens, "gate_up_proj", offs, output_dtype)
+        return self._expert_proj(self._fused_glu_mul.packed(gate_up, sorted_weights), "down_proj", offs, output_dtype)
 
     def _grouped_expert_ffn(
         self,

@@ -189,6 +189,21 @@ class MoEWeightedUnpermute(torch.autograd.Function):
         return grad_expert, grad_weights.to(weights.dtype) if ctx.weight_grad else None, None, None
 
 
+class MoEUnpermute(torch.autograd.Function):
+    """``out[r] = sum_k rows[j]`` for ``j = inv_map[r, k]``: :class:`MoEGatherPermute` transposed, for rows that
+    already carry their routing weight. It keeps none of them."""
+
+    @staticmethod
+    def forward(ctx, rows: torch.Tensor, sorted_token_idx: torch.Tensor, inv_map: torch.Tensor):
+        ctx.save_for_backward(sorted_token_idx)
+        return gather_reduce_rows(rows, inv_map)
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        (sorted_token_idx,) = ctx.saved_tensors
+        return grad_out.index_select(0, sorted_token_idx), None, None
+
+
 class MoEExpertBiasGather(torch.autograd.Function):
     """``bias[eids]`` to expert-sorted tokens. The default index_add_ backward is a bf16 atomic scatter that
     serializes, as all of an expert's tokens hit one bias row; here ``grad_bias`` is the one GEMM
@@ -219,6 +234,7 @@ def warm_permute_kernels(num_tokens: int, hidden: int, top_k: int, device: torch
     weights = torch.zeros((n_sorted,), device=device, dtype=dtype, requires_grad=True)
     permuted = MoEGatherPermute.apply(tokens, sorted_token_idx, inv_map)
     unpermuted = MoEWeightedUnpermute.apply(expert_out, weights, sorted_token_idx, inv_map)
+    unpermuted = unpermuted + MoEUnpermute.apply(expert_out, sorted_token_idx, inv_map)
     torch.autograd.grad(permuted.sum() + unpermuted.sum(), (tokens, expert_out, weights))
     _warm_index_select(hidden, device, dtype)
 

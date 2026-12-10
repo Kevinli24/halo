@@ -431,7 +431,7 @@ size: the kernels take their row, block and slot counts with `do_not_specialize`
 binary per class of them (1, a multiple of 16, neither). The routing sort is the counting sort at every `ep_size`
 on CUDA, sized by the receive counts or, at `ep_size` 1, by every slot: the torch construction's argsort picks its
 kernels by the slot count. The weighted unpermute's backward takes its routing-weight-gradient switch the same way, so the one warm
-compile also serves routing weights that need no gradient.
+compile also serves routing weights that need no gradient. A layer that takes the routing weight inside its GLU combine (`_ROUTING_WEIGHTS_IN_GLU`) warms that FFN in place of the unweighted one, and `warm_permute_kernels` runs the plain unpermute with the weighted one.
 
 A first launch also loads its kernel (CUDA lazy loading).
 `index_select` takes a separate kernel for an index of up to 16 rows, so the routing sort's backward reads the

@@ -140,6 +140,7 @@ def _glu_fwd_kernel(
     gate_ptr,
     up_ptr,
     out_ptr,
+    weight_ptr,
     n_rows,
     width,
     stride_gate,
@@ -149,6 +150,7 @@ def _glu_fwd_kernel(
     ACTIVATION: tl.constexpr,
     CLAMP_ACTIVATED: tl.constexpr,
     UP_PLUS_ONE: tl.constexpr,
+    WEIGHTED: tl.constexpr,
     BLOCK_M: tl.constexpr,
     ROWS: tl.constexpr,
 ):
@@ -172,6 +174,9 @@ def _glu_fwd_kernel(
         else:
             activated, up_g, _, _, _ = _clamped_glu_terms(gate, up, alpha, limit, CLAMP_ACTIVATED, UP_PLUS_ONE)
             out = activated * up_g
+        if WEIGHTED:
+            # A tile's rows past the last one read the last row's weight and store nothing.
+            out = out * tl.load(weight_ptr + tl.minimum(row, n_rows - 1)).to(tl.float32)
         tl.store(out_ptr + row * width + cols, out, mask=mask)
 
 
@@ -182,6 +187,8 @@ def _glu_bwd_kernel(
     dout_ptr,
     dgate_ptr,
     dup_ptr,
+    weight_ptr,
+    dweight_ptr,
     n_rows,
     width,
     stride_gate,
@@ -193,6 +200,7 @@ def _glu_bwd_kernel(
     ACTIVATION: tl.constexpr,
     CLAMP_ACTIVATED: tl.constexpr,
     UP_PLUS_ONE: tl.constexpr,
+    WEIGHTED: tl.constexpr,
     BLOCK_M: tl.constexpr,
     ROWS: tl.constexpr,
 ):
@@ -210,18 +218,21 @@ def _glu_bwd_kernel(
             activated = gate * sigmoid
             dgate = dout * up * (sigmoid * (1.0 + gate * (1.0 - sigmoid)))
             dup = dout * activated
+            value = activated * up
         elif ACTIVATION == 1:
             activated, tanh_inner = _gelu_tanh_terms(gate)
             inner_grad = _GELU_SQRT_2_OVER_PI * (1.0 + 3.0 * _GELU_TANH_COEFF * (gate * gate))
             activation_grad = 0.5 * (1.0 + tanh_inner) + 0.5 * gate * (1.0 - tanh_inner * tanh_inner) * inner_grad
             dgate = dout * up * activation_grad
             dup = dout * activated
+            value = activated * up
         elif ACTIVATION == 3:
             capped_gate, sigmoid, capped_up, tanh_gate, tanh_up = _softcapped_glu_terms(gate, up, alpha, limit)
             activated = capped_gate * sigmoid
             dactivated = (1.0 - tanh_gate * tanh_gate) * sigmoid + capped_gate * sigmoid * (1.0 - sigmoid)
             dgate = dout * capped_up * dactivated
             dup = dout * activated * (1.0 - tanh_up * tanh_up)
+            value = activated * capped_up
         else:
             activated, up_g, gate_a, s, glu = _clamped_glu_terms(gate, up, alpha, limit, CLAMP_ACTIVATED, UP_PLUS_ONE)
             dglu = s + gate_a * alpha * s * (1.0 - s)
@@ -230,6 +241,15 @@ def _glu_bwd_kernel(
             gate_in = tl.where(glu <= limit, 1.0, 0.0) if CLAMP_ACTIVATED else tl.where(gate <= limit, 1.0, 0.0)
             dgate = dout * up_g * dglu * gate_in
             dup = dout * activated * up_in
+            value = activated * up_g
+        if WEIGHTED:
+            # ``dout`` is the gradient of ``weight * value``. The weight's own gradient is one partial dot product per
+            # column program, summed by the caller (no atomics), in a buffer padded to whole row tiles.
+            partial = tl.sum(tl.where(mask, dout * value, 0.0), axis=0)
+            tl.store(dweight_ptr + row * tl.num_programs(1) + tl.program_id(1), partial)
+            weight = tl.load(weight_ptr + tl.minimum(row, n_rows - 1)).to(tl.float32)
+            dgate = dgate * weight
+            dup = dup * weight
         tl.store(dgate_ptr + row * stride_dgate + cols, dgate, mask=mask)
         tl.store(dup_ptr + row * stride_dup + cols, dup, mask=mask)
 
@@ -250,11 +270,26 @@ def _kernel_args(combine: GluCombine) -> dict:
     }
 
 
-def _glu_forward(gate: torch.Tensor, up: torch.Tensor, combine: GluCombine) -> torch.Tensor:
+def _glu_forward(
+    gate: torch.Tensor, up: torch.Tensor, combine: GluCombine, row_weights: torch.Tensor | None = None
+) -> torch.Tensor:
+    """``combine(gate, up)``, each row times its entry of ``row_weights`` where given."""
     n_rows, width = gate.shape
     out = torch.empty((n_rows, width), device=gate.device, dtype=gate.dtype)
     grid, tile = _glu_launch(n_rows, width)
-    _glu_fwd_kernel[grid](gate, up, out, n_rows, width, gate.stride(0), up.stride(0), **_kernel_args(combine), **tile)
+    _glu_fwd_kernel[grid](
+        gate,
+        up,
+        out,
+        gate if row_weights is None else row_weights,  # unread without weights
+        n_rows,
+        width,
+        gate.stride(0),
+        up.stride(0),
+        **_kernel_args(combine),
+        WEIGHTED=row_weights is not None,
+        **tile,
+    )
     return out
 
 
@@ -265,15 +300,23 @@ def _glu_backward(
     dgate: torch.Tensor,
     dup: torch.Tensor,
     combine: GluCombine,
-) -> None:
+    row_weights: torch.Tensor | None = None,
+) -> torch.Tensor | None:
+    """Writes ``dgate`` and ``dup``; with ``row_weights``, the forward's, returns their fp32 gradient too."""
     n_rows, width = gate.shape
     grid, tile = _glu_launch(n_rows, width)
+    weighted = row_weights is not None
+    partials = torch.empty(
+        (grid[0] * tile["ROWS"], grid[1]) if weighted else (0,), device=gate.device, dtype=torch.float32
+    )
     _glu_bwd_kernel[grid](
         gate,
         up,
         grad_out.contiguous().view(n_rows, width),
         dgate,
         dup,
+        row_weights if weighted else gate,  # unread without weights
+        partials,
         n_rows,
         width,
         gate.stride(0),
@@ -281,8 +324,10 @@ def _glu_backward(
         dgate.stride(0),
         dup.stride(0),
         **_kernel_args(combine),
+        WEIGHTED=weighted,
         **tile,
     )
+    return partials[:n_rows].sum(-1) if weighted else None
 
 
 class _FusedGLU(torch.autograd.Function):
@@ -326,6 +371,36 @@ class _FusedPackedGLU(torch.autograd.Function):
         grad = torch.empty(rows2d.shape, device=rows2d.device, dtype=rows2d.dtype)
         _glu_backward(rows2d[:, :width], rows2d[:, width:], grad_out, grad[:, :width], grad[:, width:], ctx.combine)
         return grad.view(ctx.shape), None
+
+
+class _WeightedPackedGLU(torch.autograd.Function):
+    """:class:`_FusedPackedGLU` over ``[N, 2M]`` rows, each row's output times its weight before the store. The weight's
+    gradient ``<grad_out[r], glu[r]>`` is rebuilt from ``gate_up`` in the backward, so nothing of the output is kept:
+    an MoE layer scales by the routing weight here and its unpermute then keeps no expert output."""
+
+    @staticmethod
+    def forward(ctx, gate_up: torch.Tensor, row_weights: torch.Tensor, combine: GluCombine) -> torch.Tensor:
+        width = gate_up.shape[-1] // 2
+        row_weights = row_weights.contiguous()
+        ctx.save_for_backward(gate_up, row_weights)
+        ctx.combine = combine
+        return _glu_forward(gate_up[:, :width], gate_up[:, width:], combine, row_weights)
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        gate_up, row_weights = ctx.saved_tensors
+        width = gate_up.shape[-1] // 2
+        grad = torch.empty_like(gate_up)
+        row_grad = _glu_backward(
+            gate_up[:, :width],
+            gate_up[:, width:],
+            grad_out,
+            grad[:, :width],
+            grad[:, width:],
+            ctx.combine,
+            row_weights,
+        )
+        return grad, row_grad.to(row_weights.dtype), None
 
 
 def fused_glu_enabled() -> bool:
@@ -380,10 +455,22 @@ class GluCombine:
             return _FusedGLU.apply(gate, up, self)
         return self._eager(gate, up)
 
-    def packed(self, gate_up: torch.Tensor) -> torch.Tensor:
+    def packed(self, gate_up: torch.Tensor, row_weights: torch.Tensor | None = None) -> torch.Tensor:
+        """The combine over a ``[..., 2M]`` ``[gate | up]``. ``row_weights`` scales each row of an ``[N, 2M]`` one
+        inside the kernel, which a caller needing ``weight * out`` and the weight's gradient can then not keep."""
+        if row_weights is None:
+            if gate_up.is_cuda and fused_glu_enabled():
+                return _FusedPackedGLU.apply(gate_up, self)
+            return self._eager(*gate_up.chunk(2, dim=-1))
+        if gate_up.dim() != 2 or row_weights.shape != gate_up.shape[:1]:
+            raise ValueError(
+                f"The weighted {self.name} combine takes [N, 2M] rows and one weight a row, got "
+                f"{tuple(gate_up.shape)} and {tuple(row_weights.shape)}."
+            )
         if gate_up.is_cuda and fused_glu_enabled():
-            return _FusedPackedGLU.apply(gate_up, self)
-        return self._eager(*gate_up.chunk(2, dim=-1))
+            return _WeightedPackedGLU.apply(_as_rows(gate_up), row_weights.to(gate_up.dtype), self)
+        out = self._eager(*gate_up.chunk(2, dim=-1))
+        return out * row_weights.unsqueeze(-1).to(out.dtype)
 
     def _eager(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
         if self.activation == _SILU:
