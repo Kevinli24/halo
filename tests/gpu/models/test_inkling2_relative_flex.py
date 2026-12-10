@@ -15,12 +15,14 @@ import torch
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 
 from halo.kernels import relative_attention
+from halo.kernels.relative_attention import RelativeLogits
 from halo.models.attention import inkling2_relative_flex as kernel
 from halo.models.attention.inkling2_relative_flex import (
     INKLING2_RELATIVE_FLEX,
     inkling2_relative_flex_attention,
     register_inkling2_relative_flex,
 )
+from halo.models.families import inkling2 as inkling2_family
 from halo.models.families.inkling2 import apply_inkling2_patches
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.inkling2 import excite_messages
@@ -371,6 +373,69 @@ def check_layers_share_the_query_stops() -> None:
     assert relative_attention._query_stops(first.clone(), block).equal(stops)
 
 
+def check_mini_rebuilding_logits_matches_eager() -> None:
+    """The tiny model's logits are far under the share of the device at which a layer hands them over unbuilt, so
+    the other checks keep them built. With the share at zero every layer's attention rebuilds them."""
+    with mock.patch.object(inkling2_family, "_REBUILT_LOGITS_DEVICE_SHARE", 0.0):
+        calls = mock.Mock(wraps=RelativeLogits.dense)
+        with mock.patch.object(RelativeLogits, "dense", lambda logits: calls(logits)):
+            check_matches_eager(family="inkling2_loop_text")
+    assert calls.call_count, "no attention call took the logits unbuilt"
+
+
+def check_unbuilt_logits_match_built() -> None:
+    """The fused kernels handed ``RelativeLogits`` (the states and the projection) against the logits built ahead:
+    the same output and input gradients bit for bit, the projection's gradient within bf16 rounding (one matmul here,
+    a sum of per-token products in autograd), and no tensor of the logits' size kept for the backward."""
+    heads, kv_heads, head_dim, extent, rank, length, window = 6, 2, 128, 200, 16, 700, 256
+    position_ids = torch.cat([torch.arange(n, device=DEV) for n in (300, 212, 188)])[None]
+    shapes = {
+        "query": (1, heads, length, head_dim),
+        "key": (1, kv_heads, length, head_dim),
+        "value": (1, kv_heads, length, head_dim),
+        "sinks": (1, heads, length, 1),
+        "states": (1, length, heads, rank),
+        "proj": (rank, extent),
+    }
+
+    def output_and_gradients(unbuilt: bool):
+        generator = torch.Generator(device=DEV).manual_seed(7)
+        inputs = {
+            name: torch.randn(*shape, device=DEV, generator=generator).bfloat16().requires_grad_()
+            for name, shape in shapes.items()
+        }
+        logits = RelativeLogits(inputs["states"], inputs["proj"])
+        out, _ = inkling2_relative_flex_attention(
+            _Layer(),
+            inputs["query"],
+            inputs["key"],
+            inputs["value"],
+            None,
+            scaling=head_dim**-0.5,
+            sliding_window=window,
+            position_bias=logits if unbuilt else logits.dense(),
+            sinks=inputs["sinks"],
+            position_ids=position_ids,
+        )
+        node = out.grad_fn
+        while type(node).__name__ != "_RelativeAttentionBackward":
+            node = node.next_functions[0][0]
+        kept = max(tensor.numel() for tensor in node.saved_tensors if tensor is not None)
+        out.float().square().sum().backward()
+        return {"output": out.detach(), **{name: tensor.grad for name, tensor in inputs.items()}}, kept
+
+    built, kept_built = output_and_gradients(False)
+    unbuilt, kept_unbuilt = output_and_gradients(True)
+    for name in built:
+        if name != "proj":
+            assert torch.equal(built[name], unbuilt[name]), f"{name} differs between built and unbuilt logits"
+    gap = ((built["proj"].float() - unbuilt["proj"].float()).norm() / built["proj"].float().norm()).item()
+    assert gap < 2e-2, f"the projection's gradient is {gap:.2e} apart"
+    logits_size = heads * length * extent
+    assert kept_built >= logits_size > kept_unbuilt, (kept_built, kept_unbuilt, logits_size)
+    log(f"  largest tensor kept for the backward: {kept_built:,} values built, {kept_unbuilt:,} unbuilt")
+
+
 @gpu_test_main(exact_world_size=1, prefix="inkling2_relative_flex", partial_state=False)
 def run(ctx) -> dict:
     apply_inkling2_patches()
@@ -387,6 +452,8 @@ def run(ctx) -> dict:
     record_check(checks, "bf16_against_fp64", check_bf16_against_fp64)
     record_check(checks, "fused_masks_against_fp64", check_fused_masks_against_fp64)
     record_check(checks, "layers_share_the_query_stops", check_layers_share_the_query_stops)
+    record_check(checks, "unbuilt_logits_match_built", check_unbuilt_logits_match_built)
+    record_check(checks, "mini_matches_eager_rebuilding_logits", check_mini_rebuilding_logits_matches_eager)
     return {"checks": checks}
 
 

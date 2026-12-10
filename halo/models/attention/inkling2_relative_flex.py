@@ -16,7 +16,7 @@ from torch.nn.attention.flex_attention import AuxRequest, BlockMask, create_bloc
 from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, eager_mask, flash_attention_mask
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
-from halo.kernels.relative_attention import RELATIVE_ATTENTION_HEAD_DIMS, relative_attention
+from halo.kernels.relative_attention import RELATIVE_ATTENTION_HEAD_DIMS, RelativeLogits, relative_attention
 from halo.log import warn_once
 from halo.runtime.ranks import is_global_main_process
 
@@ -195,7 +195,7 @@ def inkling2_relative_flex_attention(
     scaling: float,
     dropout: float = 0.0,
     sliding_window: int | None = None,
-    position_bias: torch.Tensor | None = None,
+    position_bias: torch.Tensor | RelativeLogits | None = None,
     sinks: torch.Tensor | None = None,
     position_ids: torch.Tensor | None = None,
     **kwargs,
@@ -251,6 +251,9 @@ def inkling2_relative_flex_attention(
             # The kernel takes the sinks as a logit of its own and lays the output out [B, Q, H, D].
             out, _ = relative_attention(query, key, value, position_bias, first, valid, scaling, sinks.squeeze(-1))
         return out.transpose(1, 2).contiguous(), None
+    if isinstance(position_bias, RelativeLogits):
+        # The layer's patch hands the logits over unbuilt, and only the fused kernels build their own.
+        position_bias = position_bias.dense()
     block_masks = _row_block_masks(position_ids, attention_mask, sliding_window, batch, length)
     padding = max(_MIN_ROW_LENGTH - length, 0)
     if padding:

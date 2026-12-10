@@ -6,6 +6,7 @@ and the natural-log ``logsumexp``, so the caller applies the sinks."""
 from __future__ import annotations
 
 import functools
+from typing import NamedTuple
 
 import torch
 import triton
@@ -280,10 +281,31 @@ def _query_stops(first: torch.Tensor, block: int) -> torch.Tensor:
     return stops[1]
 
 
+class RelativeLogits(NamedTuple):
+    """The relative logits before they are built: ``states`` ``[B, L, H, rank]`` and ``proj`` ``[rank, extent]``,
+    whose product is the ``[B, H, L, extent]`` logits once transposed. Handed these, ``relative_attention`` builds the
+    logits itself, forward and backward, and keeps the states instead: Inkling-2-Mini's 24 heads of 1,024 distances
+    are ten hidden states' worth of memory a layer would hold until its backward."""
+
+    states: torch.Tensor
+    proj: torch.Tensor
+
+    @property
+    def shape(self) -> tuple[int, ...]:
+        batch, length, heads, _ = self.states.shape
+        return (batch, heads, length, self.proj.shape[-1])
+
+    def dense(self) -> torch.Tensor:
+        return (self.states @ self.proj).transpose(1, 2)
+
+
 class _RelativeAttention(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, q, k, v, rel, first, valid, scale, sinks):
+    def forward(ctx, q, k, v, rel, proj, first, valid, scale, sinks):
         B, H, L, D = q.shape
+        states = rel
+        if proj is not None:
+            rel = RelativeLogits(states, proj).dense()
         KVH, E = k.shape[1], rel.shape[-1]
         q, k, v, rel = (_last_dim_dense(t) for t in (q, k, v, rel))
         launch = _launches(q.device.index)["fwd"]
@@ -297,7 +319,7 @@ class _RelativeAttention(torch.autograd.Function):
             *_strides(o, (0, 1, 2)), first.stride(0), valid.stride(0), *_strides(sink, (0, 1, 2)),
             H, KVH, L, E, scale * _LOG2E, D=D, **launch, HAS_SINK=sinks is not None,
         )  # fmt: skip
-        ctx.save_for_backward(q, k, v, rel, first, valid, o, lse, sinks)
+        ctx.save_for_backward(q, k, v, rel if proj is None else states, proj, first, valid, o, lse, sinks)
         ctx.scale = scale
         if sinks is not None:
             # The sinks' gradient comes from the output's alone: the logsumexp that holds them is not a second path.
@@ -311,8 +333,11 @@ class _RelativeAttention(torch.autograd.Function):
         gradient, each (query, distance) entry once, with no atomics. A block loop stops at the query block's first
         reachable key, so a sliding-window layer reads its window alone. Each gradient is written in its input's
         memory layout, so the transposes around the call copy nothing on the way back."""
-        q, k, v, rel, first, valid, o, lse, sinks = ctx.saved_tensors
+        q, k, v, rel, proj, first, valid, o, lse, sinks = ctx.saved_tensors
         B, H, L, D = q.shape
+        states = rel
+        if proj is not None:
+            rel = RelativeLogits(states, proj).dense()
         KVH, E = k.shape[1], rel.shape[-1]
         launches = _launches(q.device.index)
         do = _last_dim_dense(do)
@@ -346,21 +371,26 @@ class _RelativeAttention(torch.autograd.Function):
             *_strides(dq, (0, 1, 2)), *_strides(drel, (0, 1, 2, 3)),
             H, KVH, L, E, qk_scale, ctx.scale, D=D, **launches["dq"],
         )  # fmt: skip
-        return dq, dk, dv, drel, None, None, None, dsink
+        if proj is None:
+            return dq, dk, dv, drel, None, None, None, None, dsink
+        # The gradients of the product the forward built, as autograd's own matmul gives them.
+        drel = drel.transpose(1, 2)
+        dproj = states.flatten(0, 2).t() @ drel.flatten(0, 2) if ctx.needs_input_grad[4] else None
+        return dq, dk, dv, drel @ proj.t(), dproj, None, None, None, dsink
 
 
 def relative_attention(
     query: torch.Tensor,
     key: torch.Tensor,
     value: torch.Tensor,
-    relative: torch.Tensor,
+    relative: torch.Tensor | RelativeLogits,
     first: torch.Tensor,
     valid: torch.Tensor,
     scale: float,
     sinks: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """``query`` ``[B, H, L, D]``, ``key``/``value`` ``[B, KVH, L, D]``, ``relative`` the ``[B, H, L, extent]``
-    logits (any strides), ``first`` and ``valid`` contiguous int32 ``[B, L]``: each query's first reachable key,
+    logits (any strides) or the ``RelativeLogits`` they are built from, ``first`` and ``valid`` contiguous int32 ``[B, L]``: each query's first reachable key,
     nondecreasing along a row, and 1 at the keys a query may read. Returns the output ``[B, H, L, D]``, laid out
     ``[B, L, H, D]`` in memory, and the natural-log ``logsumexp`` ``[B, H, L]`` in fp32, ``-inf`` at a query with no
     key in reach (whose output is 0). ``sinks`` (``[B, H, L]``, any strides) adds each query one logit with a zero
@@ -376,4 +406,6 @@ def relative_attention(
         or not (first.is_contiguous() and valid.is_contiguous())
     ):
         raise ValueError("relative_attention takes contiguous int32 first and valid bounds.")
-    return _RelativeAttention.apply(query, key, value, relative, first, valid, scale, sinks)
+    built = isinstance(relative, torch.Tensor)
+    relative, proj = (relative, None) if built else relative
+    return _RelativeAttention.apply(query, key, value, relative, proj, first, valid, scale, sinks)

@@ -18,6 +18,7 @@ import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop
 from halo.kernels.block_residual import BLOCK_RESIDUAL_WIDTH, block_attention_residual
 from halo.kernels.l2_clip import l2_clip, supports_l2_clip
 from halo.kernels.message_gate import gate_combine, norm_pair
+from halo.kernels.relative_attention import RelativeLogits
 from halo.kernels.short_convolution import (
     NORM_L2_CLIP,
     NORM_NONE,
@@ -163,6 +164,27 @@ def _relative_distance_forward(upstream):
     return get_relative_distance
 
 
+# A call whose relative logits take more than this share of the device hands them over unbuilt, and the attention
+# rebuilds them in its backward instead of keeping them: one matmul more per call, which costs a short step about
+# 2% and frees a sixth of what a layer holds where memory decides how many layers are checkpointed. On an H200
+# the line falls between 4,096 and 8,192 tokens, and the 48 layer calls of a forward then keep under a tenth of
+# the device in logits.
+_REBUILT_LOGITS_DEVICE_SHARE = 1 / 512
+
+
+@functools.cache
+def _device_bytes(device_index: int) -> int:
+    return torch.cuda.get_device_properties(device_index).total_memory
+
+
+def _rebuilds_relative_logits(logits: RelativeLogits) -> bool:
+    states = logits.states
+    if not states.is_cuda:
+        return False
+    logits_bytes = states[..., 0].numel() * logits.proj.shape[-1] * states.element_size()
+    return logits_bytes > _REBUILT_LOGITS_DEVICE_SHARE * _device_bytes(states.device.index)
+
+
 def _relative_position_bias_forward(upstream):
     """Under ``inkling2_relative_flex``, the ``[batch, heads, q_len, rel_extent]`` logits in place of the dense
     ``[batch, heads, q_len, kv_len]`` bias the eager path adds."""
@@ -177,8 +199,9 @@ def _relative_position_bias_forward(upstream):
             return upstream(self, hidden_states, relative_distance, position_ids)
         relative_states = self.linear(hidden_states).view(*hidden_states.shape[:-1], self.num_heads, -1)
         relative_states = self.norm(relative_states, position_ids)
-        # relative_states: [batch, q_len, num_heads, d_rel] -> [batch, num_heads, q_len, rel_extent]
-        return (relative_states @ self.proj).transpose(1, 2)
+        # relative_states [batch, q_len, num_heads, d_rel] times proj: [batch, num_heads, q_len, rel_extent] logits
+        logits = RelativeLogits(relative_states, self.proj)
+        return logits if _rebuilds_relative_logits(logits) else logits.dense()
 
     return forward
 
