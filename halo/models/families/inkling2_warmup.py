@@ -38,7 +38,9 @@ def _zeros(device: torch.device, dtype: torch.dtype, *shape: int, trained: bool 
 def _warm_block_residual(device, dtype, partial_dtype, hidden: int, queries: int, n_blocks: int) -> None:
     if hidden % BLOCK_RESIDUAL_WIDTH:
         return
-    blocks, partial = _zeros(device, dtype, 1, n_blocks, hidden), _zeros(device, partial_dtype, 1, hidden)
+    stacked = partial_dtype is None  # the messages' launch: the partial state is the last of one stack
+    blocks = _zeros(device, dtype, 1, n_blocks + stacked, hidden)
+    partial = None if stacked else _zeros(device, partial_dtype, 1, hidden)
     query = _zeros(device, torch.float32, queries, hidden)
     block_attention_residual(blocks, partial, query, 1e-6).sum().backward()
 
@@ -141,9 +143,12 @@ def _layer_layouts(layer: nn.Module) -> set[tuple]:
     return layouts
 
 
-def _residual_layout(residual: nn.Module, weight: torch.Tensor, partial_dtype: torch.dtype, n_blocks: int) -> tuple:
+def _residual_layout(
+    residual: nn.Module, weight: torch.Tensor, partial_dtype: torch.dtype | None, n_blocks: int
+) -> tuple:
     """A residual's launch over ``n_blocks`` finished states at the dtype of ``weight``, its queries one ``[hidden]``
-    row, ``[queries, hidden]`` or, for the messages, ``[loop layers, 4, hidden]``."""
+    row, ``[queries, hidden]`` or, for the messages, ``[loop layers, 4, hidden]``. The messages read their partial
+    state from the stack of the finished ones, and name no dtype for it."""
     query = residual.query
     queries = query.shape[-2] if query.dim() > 1 else 1
     return (_warm_block_residual, weight.device, weight.dtype, partial_dtype, query.shape[-1], queries, n_blocks)
@@ -173,7 +178,7 @@ def inkling2_kernel_layouts(model: nn.Module) -> set[tuple]:
         if weight is not None:
             layouts.add(_residual_layout(text_model.final_input, weight, weight.dtype, blocks))
             if hasattr(text_model, "message_input"):  # over the previous pass's loop blocks, less its first
-                layouts.add(_residual_layout(text_model.message_input, weight, weight.dtype, max(loop_blocks - 1, 0)))
+                layouts.add(_residual_layout(text_model.message_input, weight, None, max(loop_blocks - 1, 0)))
     return layouts
 
 

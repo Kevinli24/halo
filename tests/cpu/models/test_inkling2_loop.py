@@ -102,9 +102,41 @@ def test_the_message_residual_matches_upstreams_attention():
     partial = torch.randn(2, 5, hidden, generator=generator, dtype=torch.float64)
     for loop_layer in range(END - START):
         upstream = UPSTREAM_MESSAGE_ATTENTION_RESIDUAL_FORWARD(module, block_states, partial, loop_layer)
-        patched = _message_attention_residual_forward(module, block_states, partial, loop_layer)
+        # The decoder's call hands back the states, and a layer's call with them alone reads its messages.
+        states = _message_attention_residual_forward(module, block_states, partial, loop_layer)
+        assert states.shape == (2, 5, 4, hidden)
+        assert _message_attention_residual_forward(module, block_states, partial, loop_layer + 1) is states
+        patched = _message_attention_residual_forward(module, states, None, loop_layer)
         assert patched.shape == (2, 5, 4, hidden)
         torch.testing.assert_close(patched, upstream, rtol=1e-6, atol=1e-6)
+
+
+@pytest.mark.parametrize("reentrant", [True, False])
+def test_a_looped_layer_is_handed_its_passes_one_stack(reentrant):
+    """What a checkpoint keeps of a later pass is its input: the states every looped layer of the pass reads its
+    messages from, one tensor at the run dtype, and no layer's own fp32 messages."""
+    model = _tiny()
+    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": reentrant})
+    handed: list[torch.Tensor | None] = []
+    for layer in model.model.layers[START:END]:
+        layer.register_forward_pre_hook(lambda _, args: handed.append(args[2] if len(args) > 2 else None))
+    model(input_ids=_input_ids(), labels=_input_ids()).loss.backward()
+    looped = END - START
+    forward = handed[: PASSES * looped]
+    assert all(messages is None for messages in forward[:looped])
+    for later in range(1, PASSES):
+        stacks = forward[later * looped : (later + 1) * looped]
+        assert all(stack is stacks[0] for stack in stacks)
+        assert stacks[0].dtype == model.dtype and stacks[0].shape[-1] == model.config.hidden_size
+    assert forward[looped] is not forward[2 * looped]
+
+
+def test_a_looped_layer_outside_its_backbone_refuses_messages():
+    config = loop_modeling.Inkling2LoopTextConfig(**TINY_INKLING2_LOOP_TEXT)
+    layer = loop_modeling.Inkling2LoopSlidingLoopDecoderLayer(config, START)
+    states = torch.zeros(1, 4, config.hidden_size)
+    with pytest.raises(RuntimeError, match="outside its backbone's forward"):
+        layer(states, states[..., None, :], states[..., None, :])
 
 
 def _count_block_calls(model) -> dict[int, int]:

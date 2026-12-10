@@ -216,9 +216,9 @@ def _dquery_kernel(
     tl.store(part_ptr + split * QP * H + q_rows[:, None] * H + cols[None, :], acc)
 
 
-def _shapes(block_states: torch.Tensor, partial: torch.Tensor, query: torch.Tensor):
-    hidden = partial.shape[-1]
-    n_blocks = block_states.shape[-2]
+def _shapes(block_states: torch.Tensor, partial: torch.Tensor | None, query: torch.Tensor):
+    hidden = block_states.shape[-1]
+    n_blocks = block_states.shape[-2] - (partial is None)
     queries = query.numel() // hidden
     return hidden, n_blocks, queries, max(triton.next_power_of_2(queries), 2), triton.next_power_of_2(n_blocks + 1)
 
@@ -227,10 +227,15 @@ class _BlockAttentionResidual(torch.autograd.Function):
     @staticmethod
     def forward(ctx, block_states, partial, query, eps):
         hidden, n_blocks, queries, qp, nbp = _shapes(block_states, partial, query)
-        lead = partial.shape[:-1]
-        part = partial.reshape(-1, hidden).contiguous()
+        lead = block_states.shape[:-2]
+        if partial is None:
+            # One stack, its last state the partial one: both are read where they lie, a whole stack apart per row.
+            blocks = block_states.reshape(-1, (n_blocks + 1) * hidden).contiguous()
+            part = blocks[:, n_blocks * hidden :]
+        else:
+            part = partial.reshape(-1, hidden).contiguous()
+            blocks = block_states.reshape(part.shape[0], n_blocks * hidden).contiguous()
         rows = part.shape[0]
-        blocks = block_states.reshape(rows, n_blocks * hidden).contiguous()
         q = query.float().reshape(queries, hidden).contiguous()
         out = torch.empty((rows, queries, hidden), device=part.device, dtype=torch.float32)
         rstd = torch.empty((rows, nbp), device=part.device, dtype=torch.float32)
@@ -267,7 +272,7 @@ class _BlockAttentionResidual(torch.autograd.Function):
             lead,
             block_states.shape,
             block_states.dtype,
-            partial.dtype,
+            None if partial is None else partial.dtype,
             query.shape,
             query.dtype,
         )
@@ -292,8 +297,12 @@ class _BlockAttentionResidual(torch.autograd.Function):
         ) = ctx.meta
         rows = part.shape[0]
         dout = grad_out.float().reshape(rows, queries, hidden).contiguous()
-        dblocks = torch.empty((rows, n_blocks * hidden), device=part.device, dtype=blocks_dtype)
-        dpartial = torch.empty((rows, hidden), device=part.device, dtype=partial_dtype)
+        if partial_dtype is None:  # one stack: its gradient is written whole, the partial state's as its last
+            dblocks = torch.empty((rows, (n_blocks + 1) * hidden), device=part.device, dtype=blocks_dtype)
+            dpartial = dblocks[:, n_blocks * hidden :]
+        else:
+            dblocks = torch.empty((rows, n_blocks * hidden), device=part.device, dtype=blocks_dtype)
+            dpartial = torch.empty((rows, hidden), device=part.device, dtype=partial_dtype)
         coef = torch.empty((rows, qp, nbp), device=part.device, dtype=torch.float32)
         if rows:
             _bwd_kernel[(rows,)](
@@ -345,13 +354,16 @@ class _BlockAttentionResidual(torch.autograd.Function):
                     num_warps=_WARPS,
                 )
             dquery = parts.sum(0)[:queries].reshape(query_shape).to(query_dtype)
+        if partial_dtype is None:
+            return dblocks.view(blocks_shape), None, dquery, None
         return dblocks.view(blocks_shape), dpartial.view(*lead, hidden), dquery, None
 
 
 def block_attention_residual(
-    block_states: torch.Tensor, partial: torch.Tensor, query: torch.Tensor, eps: float
+    block_states: torch.Tensor, partial: torch.Tensor | None, query: torch.Tensor, eps: float
 ) -> torch.Tensor:
     """``[..., queries, hidden]`` fp32: each position's queries over its ``[..., blocks, hidden]`` finished states and
     its ``[..., hidden]`` partial one, every state RMS-normalized (no weight), scores scaled by ``hidden ** -0.5`` and
-    softmaxed over the states. CUDA only, at ``hidden`` a multiple of 128."""
+    softmaxed over the states. With ``partial`` None the partial state is the last of ``block_states``: the stack is
+    read in place and takes its gradient whole. CUDA only, at ``hidden`` a multiple of 128."""
     return _BlockAttentionResidual.apply(block_states, partial, query, eps)

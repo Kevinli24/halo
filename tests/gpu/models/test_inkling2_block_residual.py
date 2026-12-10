@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import torch
 from transformers.models.inkling2.modeling_inkling2 import Inkling2BlockAttentionResidual
 
+from halo.kernels.block_residual import block_attention_residual
 from halo.models.families.inkling2 import UPSTREAM_BLOCK_ATTENTION_RESIDUAL_FORWARD, _block_attention_residual_forward
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.rank_log import log
@@ -114,6 +115,30 @@ def check_fused_matches_the_matmul_path(num_queries: int, blocks: int, hidden: i
         assert torch.equal(fused[1][2], torch.zeros_like(fused[1][2])), "one state's softmax is constant"
 
 
+def check_one_stack_matches_separate_states(num_queries: int, blocks: int) -> None:
+    """The messages' call: the partial state as the last of one stack, read in place. The same launches on the same
+    values, so the output and every gradient are the separate call's bit for bit, and the stack's gradient comes back
+    whole."""
+    generator = torch.Generator(device=DEV).manual_seed(100 + 10 * num_queries + blocks)
+    tokens = 1024
+    stack = torch.randn(2, tokens, blocks + 1, MINI_HIDDEN, device=DEV, dtype=torch.bfloat16, generator=generator)
+    query = torch.randn(num_queries, MINI_HIDDEN, device=DEV, generator=generator)
+    probe = torch.randn(2, tokens, num_queries, MINI_HIDDEN, device=DEV, generator=generator)
+
+    def scored(*states):
+        leaves = [state.clone().requires_grad_() for state in (*states, query)]
+        out = block_attention_residual(*leaves[:-1], *((None,) * (3 - len(leaves))), leaves[-1], 1e-6)
+        (out * probe).sum().backward()
+        return out.detach(), [leaf.grad for leaf in leaves]
+
+    separate, (d_blocks, d_partial, d_query) = scored(stack[..., :-1, :], stack[..., -1, :])
+    stacked, (d_stack, d_stack_query) = scored(stack)
+    assert torch.equal(stacked, separate)
+    assert d_stack.shape == stack.shape and d_stack.dtype == stack.dtype
+    assert torch.equal(d_stack[..., :-1, :], d_blocks) and torch.equal(d_stack[..., -1, :], d_partial)
+    assert torch.equal(d_stack_query, d_query)
+
+
 @gpu_test_main(exact_world_size=1, prefix="inkling2_block_residual", partial_state=False)
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
@@ -136,6 +161,12 @@ def run(ctx) -> dict:
         "fused_matches_the_matmul_path[mini-1q-8b]",
         lambda: check_fused_matches_the_matmul_path(1, 8, MINI_HIDDEN),
     )
+    for blocks in (0, 2):
+        record_check(
+            checks,
+            f"one_stack_matches_separate_states[{blocks}b]",
+            lambda: check_one_stack_matches_separate_states(4, blocks),
+        )
     return {"checks": checks}
 
 

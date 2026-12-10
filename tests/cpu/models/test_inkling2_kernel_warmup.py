@@ -32,7 +32,12 @@ def test_the_residual_layouts_are_the_calls_of_a_forward(family):
 
     def record(module, arguments):
         blocks, partial, *loop_layer = arguments
-        queries = 4 if loop_layer else module.query.numel() // partial.shape[-1]
+        if loop_layer and partial is not None:
+            return  # the decoder's call, which reads nothing: it hands back the stack a layer then reads
+        if loop_layer:  # a looped layer's read of the stack, whose last state is the partial one
+            called.add((blocks.dtype, None, blocks.shape[-1], 4, blocks.shape[-2] - 1))
+            return
+        queries = module.query.numel() // partial.shape[-1]
         called.add((blocks.dtype, partial.dtype, partial.shape[-1], queries, blocks.shape[-2]))
 
     for module in model.modules():
