@@ -668,8 +668,9 @@ def apply_inkling2_patches() -> None:
         patch_layer_forward(message_gate, _message_gate_forward)
         text_model = inkling2_loop_modeling.Inkling2LoopTextModel
         patch_layer_forward(text_model, _loop_text_model_forward(text_model.forward))
-    # A looped layer of a later pass mixes fp32 messages into its states. The FSDP2 wrap's forward-input cast rounded
-    # them to the run dtype while they were the layer's input, so it was left off, and no run has had it on since the
-    # layer reads them itself.
+    # Declared while a looped layer took its fp32 messages as an input, which the FSDP2 wrap's forward-input cast
+    # would have rounded to the run dtype. The layer reads them itself now and the cast changes no text forward
+    # (tests/cpu/parallelism/test_fsdp2_inkling2_loop.py). It stays off all the same: with it on, the root would hand
+    # the vision tower pixels at the run dtype, which no run has done.
     for name in ("SlidingLoopDecoderLayer", "FullLoopDecoderLayer"):
         setattr(getattr(inkling2_loop_modeling, f"Inkling2Loop{name}"), FP32_INTERLAYER_RESIDUAL_ATTR, True)

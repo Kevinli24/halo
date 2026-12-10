@@ -1,8 +1,8 @@
 #!/usr/bin/env python
-"""Inkling-2-Mini under FSDP2 on one gloo rank. Each looped layer of a later pass takes its messages as an fp32
-positional input, which one process keeps fp32, so the wrap does too: a bf16 forward matches the unwrapped model bit for
-bit, where the wrap's forward-input cast would round the messages at every looped layer. And a ZeRO-2 unit never pairs
-a looped layer with an unlooped one."""
+"""Inkling-2-Mini under FSDP2 on one gloo rank. Each looped layer of a later pass reads its fp32 messages inside its
+own forward, from states at the run dtype, so no fp32 tensor enters a wrapped layer: a bf16 forward matches the
+unwrapped model bit for bit with the wrap's forward-input cast off, as Mini resolves it, and with it on. And a ZeRO-2
+unit never pairs a looped layer with an unlooped one."""
 
 from __future__ import annotations
 
@@ -68,8 +68,10 @@ def test_the_wrap_casts_inputs_unless_a_layer_takes_fp32(family, casts):
     assert _should_cast_forward_inputs(_tiny(family)) is casts
 
 
-@pytest.mark.parametrize("cast_forward_inputs", [None, True], ids=["as resolved", "forced cast (control)"])
+@pytest.mark.parametrize("cast_forward_inputs", [None, True], ids=["as resolved", "forced cast"])
 def test_a_bf16_fsdp2_forward_keeps_minis_fp32_messages(single_rank_mesh, cast_forward_inputs):
+    """The forced cast rounded the messages while the decoder handed them to each looped layer. A layer is handed the
+    states they are read from now, at the run dtype, and the cast changes nothing."""
     model = _tiny("inkling2_loop_text")
     input_ids = torch.randint(
         3, TINY_INKLING2_LOOP_TEXT["vocab_size"], (1, 40), generator=torch.Generator().manual_seed(1)
@@ -81,10 +83,7 @@ def test_a_bf16_fsdp2_forward_keeps_minis_fp32_messages(single_rank_mesh, cast_f
     apply_fsdp2_per_layer(model, single_rank_mesh, policy, False, IdentityParamSet())
     loss = _loss(model, input_ids)
 
-    if cast_forward_inputs is None:
-        assert torch.equal(loss, expected)
-    else:
-        assert not torch.equal(loss, expected), "premise: the cast rounds the messages"
+    assert torch.equal(loss, expected)
 
 
 def test_an_image_row_runs_at_bf16_with_fp32_pixels():
