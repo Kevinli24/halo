@@ -11,6 +11,7 @@ from halo.config_validation import differs_from_default
 from halo.env import is_accelerate_fsdp_launch, is_accelerate_launch
 from halo.runtime.ranks import get_global_world_size, is_global_main_process
 from halo.trainers.construction.trainer_rules import FSDP_SHAPING_KNOBS
+from halo.trainers.loop.module_walks import kept_module_walk
 
 logger = logging.getLogger(__name__)
 
@@ -126,21 +127,23 @@ class AcceleratorMixin:
     def _inner_training_loop(
         self, batch_size=None, args=None, resume_from_checkpoint=None, trial=None, ignore_keys_for_eval=None
     ):
-        """Skip DDP wrapping where FSDP2, the QLoRA sweep, the EP layers, TP, ETP or PP sync the gradients."""
+        """Skip DDP wrapping where FSDP2, the QLoRA sweep, the EP layers, TP, ETP or PP sync the gradients. The loop's
+        per-step ``train()``, gradient clip and ``zero_grad()`` read one kept walk of the module tree."""
         config = self.parallelism_config
-        if not (
+        loop_args = (batch_size, args, resume_from_checkpoint, trial, ignore_keys_for_eval)
+        wraps_ddp = not (
             self._fsdp_wrapped
             or self._qlora_grad_sync
             or self._mixin_manages_ep_layers
             or config.is_tp_mode
             or config.is_expert_tp_mode
             or config.is_pp_mode
-        ):
-            return super()._inner_training_loop(batch_size, args, resume_from_checkpoint, trial, ignore_keys_for_eval)
-
+        )
         original_prepare = self.accelerator.prepare
-        self.accelerator.prepare = no_wrap_prepare(original_prepare)
+        if not wraps_ddp:
+            self.accelerator.prepare = no_wrap_prepare(original_prepare)
         try:
-            return super()._inner_training_loop(batch_size, args, resume_from_checkpoint, trial, ignore_keys_for_eval)
+            with kept_module_walk(self.model):
+                return super()._inner_training_loop(*loop_args)
         finally:
             self.accelerator.prepare = original_prepare
