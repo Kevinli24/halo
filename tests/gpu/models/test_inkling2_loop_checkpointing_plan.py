@@ -21,6 +21,7 @@ from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpoint
 from halo.models.gradient_checkpointing_plan import (
     apply_checkpointing_policy,
     candidate_policies,
+    checkpoints_layer,
     plan_layer_calls,
     predict_peak,
 )
@@ -108,7 +109,9 @@ def check_prediction_covers_every_policy() -> None:
             f"{times[k]:.0f} ms a step"
         )
         assert measured <= predicted <= PREDICTION_HEADROOM * measured, (k, measured, predicted)
-        if k != 1:
+        # One set per layer misses a looped layer's later passes. A policy that leaves only single-call layers
+        # unchecked (every layer but each 12th: layer 0 alone) gives it nothing to miss.
+        if any(count > 1 and not checkpoints_layer(index, k) for index, count in enumerate(calls)):
             assert old < measured, f"every_n_layers {k}: one set per layer covers a looped layer's passes"
     # No checkpointing drops every recompute; the policies between are logged, as a laptop's clock moves by more
     # than their steps differ.
