@@ -6,6 +6,7 @@ answers all three from one walk."""
 from __future__ import annotations
 
 import contextlib
+import weakref
 from collections.abc import Iterator
 
 import torch
@@ -14,33 +15,44 @@ from torch.nn.modules.module import (
     register_module_parameter_registration_hook,
 )
 
-# Counts every module and parameter torch registers, on any model: a kept walk is good while the count stands.
-_registrations = 0
+# The walks kept now. torch reports every module and parameter it registers, on any module: a walk is good until one
+# lands on a module it lists.
+_kept_walks: weakref.WeakSet[_KeptWalk] = weakref.WeakSet()
 
 
-def _count_registration(*_) -> None:
-    global _registrations
-    _registrations += 1
+def _note_registration(module: torch.nn.Module, *_) -> None:
+    for walk in _kept_walks:
+        walk.note_registration(module)
 
 
-register_module_module_registration_hook(_count_registration)
-register_module_parameter_registration_hook(_count_registration)
+register_module_module_registration_hook(_note_registration)
+register_module_parameter_registration_hook(_note_registration)
 
 
 class _KeptWalk:
-    """A model's modules and parameters as torch's own walks list them, walked again after any registration. A module
-    or parameter taken out of the tree registers nothing and stays listed until the next walk: its mode is still
-    read and its gradient still cleared, neither of which the tree sees."""
+    """A model's modules and parameters as torch's own walks list them, walked again after a registration on one of
+    the modules listed. A container built outside the tree registers on itself and leaves the walk standing: a decoder
+    that slices its ``ModuleList`` builds one per slice, every forward. A module or parameter taken out of the tree
+    registers nothing and stays listed until the next walk: its mode is still read and its gradient still cleared,
+    neither of which the tree sees."""
 
     def __init__(self, model: torch.nn.Module):
         self._model = model
-        self._walked_at = -1
+        self._listed: set[int] = set()
+        self._stale = True
+        _kept_walks.add(self)
+
+    def note_registration(self, module: torch.nn.Module) -> None:
+        if id(module) in self._listed:
+            self._stale = True
 
     def _walk(self) -> None:
-        if self._walked_at != _registrations:
+        if self._stale:
             self._modules = list(torch.nn.Module.modules(self._model))
             self._parameters = list(torch.nn.Module.parameters(self._model))
-            self._walked_at = _registrations
+            # The list holds every module it names, so no id here is another module's.
+            self._listed = {id(module) for module in self._modules}
+            self._stale = False
 
     def train(self, mode: bool = True) -> torch.nn.Module:
         """``Module.train``, which only writes ``training`` on each module, skipped when none would change."""

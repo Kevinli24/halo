@@ -37,6 +37,19 @@ def test_a_repeated_train_walks_nothing():
     assert all(_modes(model))
 
 
+def test_a_container_outside_the_tree_leaves_the_walk_standing():
+    """A decoder that slices its ``ModuleList`` builds a new one per slice, which registers the layers on itself."""
+    model = torch.nn.Sequential(torch.nn.ModuleList([torch.nn.Linear(2, 2) for _ in range(4)]))
+    stock = list(torch.nn.Module.parameters(model))
+    with kept_module_walk(model):
+        model.train()
+        with mock.patch.object(torch.nn.Module, "named_modules", side_effect=AssertionError("walked")):
+            for _ in range(3):
+                assert len(model[0][1:3]) == 2
+                model.train()
+                assert _same(model.parameters(), stock)
+
+
 def test_train_and_eval_reach_every_module():
     model = _model()
     with kept_module_walk(model):
