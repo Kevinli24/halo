@@ -17,7 +17,7 @@ import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop
 
 from halo.kernels.block_residual import BLOCK_RESIDUAL_WIDTH, block_attention_residual
 from halo.kernels.l2_clip import l2_clip, supports_l2_clip
-from halo.kernels.message_gate import gate_combine, norm_pair
+from halo.kernels.message_gate import gate_combine, gate_project_combine, norm_pair
 from halo.kernels.relative_attention import RelativeLogits
 from halo.kernels.short_convolution import (
     NORM_L2_CLIP,
@@ -132,11 +132,15 @@ def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tens
     """Inkling-2-Mini's ``(1 - forget) * hidden + gain * message``. Upstream runs the two gate projections on fp32
     inputs against the weights it pins to fp32, which the run dtype casts. On CUDA the norms and the combine around the
     three projections run fused (``halo/kernels/message_gate.py``), and the states between them stay at the
-    projections' dtypes: the eager path's fp32 round trips between them change no value."""
+    projections' dtypes: the eager path's fp32 round trips between them change no value. A large call keeps the
+    gate's rank-wide hidden state for its backward and projects it again there (:func:`_rebuilds_gate_logits`)."""
     if hidden_states.is_cuda:
         gate_input = norm_pair(hidden_states, message, self.norm.eps, self.down_proj.weight.dtype)
         # One cast feeds both gate projections, so their gradients still meet before it, as on the eager path.
         gate_hidden_states = self.down_proj(gate_input).to(self.forget_gate_proj.weight.dtype)
+        if _rebuilds_gate_logits(self, hidden_states):
+            weights = (self.forget_gate_proj.weight, self.message_gate_proj.weight)
+            return gate_project_combine(gate_hidden_states, *weights, hidden_states, message)
         forget_logits = self.forget_gate_proj(gate_hidden_states)
         message_logits = self.message_gate_proj(gate_hidden_states.to(self.message_gate_proj.weight.dtype))
         return gate_combine(forget_logits, message_logits, hidden_states, message)
@@ -203,6 +207,9 @@ def _relative_distance_forward(upstream):
 # the line falls between 4,096 and 8,192 tokens, and the 48 layer calls of a forward then keep under a tenth of
 # the device in logits.
 _REBUILT_LOGITS_DEVICE_SHARE = 1 / 512
+# The same line for the two logits of one message gate, which are four hidden states' worth to the relative logits'
+# 10.67 at both models' widths: a looped layer's four gates keep 16 of the 64 a later-pass call holds.
+_REBUILT_GATE_LOGITS_DEVICE_SHARE = 1 / 1365
 
 
 @functools.cache
@@ -216,6 +223,30 @@ def _rebuilds_relative_logits(logits: RelativeLogits) -> bool:
         return False
     logits_bytes = states[..., 0].numel() * logits.proj.shape[-1] * states.element_size()
     return logits_bytes > _REBUILT_LOGITS_DEVICE_SHARE * _device_bytes(states.device.index)
+
+
+def _is_plain_projection(module: nn.Module) -> bool:
+    """A bias-free ``nn.Linear`` nothing wraps or hooks: its call is its matmul (an adapter's or a hooked one is not)."""
+    hooks = (module._forward_hooks, module._forward_pre_hooks, module._backward_hooks, module._backward_pre_hooks)
+    return type(module) is nn.Linear and module.bias is None and not any(hooks)
+
+
+def _rebuilds_gate_logits(gate: nn.Module, hidden_states: torch.Tensor) -> bool:
+    """Whether a message gate's backward projects its hidden state again (``gate_project_combine``) where it would
+    keep both logits: past the size at which memory decides how many layers are checkpointed, as the relative logits,
+    and with both projections plain matmuls. A wrapped or hooked projection keeps its call and its logits, once
+    logged."""
+    forget, message = gate.forget_gate_proj, gate.message_gate_proj
+    logits_bytes = 2 * hidden_states.numel() * forget.weight.element_size()
+    if logits_bytes <= _REBUILT_GATE_LOGITS_DEVICE_SHARE * _device_bytes(hidden_states.device.index):
+        return False
+    if _is_plain_projection(forget) and _is_plain_projection(message):
+        return True
+    if is_global_main_process():
+        reason = "a gate projection is wrapped, hooked or biased"
+        text = "Inkling-2-Mini's message gates keep their logits for the backward: %s."
+        warn_once(logger, _warned_fallbacks, ("message gate logits", reason), text, reason)
+    return False
 
 
 def _relative_position_bias_forward(upstream):

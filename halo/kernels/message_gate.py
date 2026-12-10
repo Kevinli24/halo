@@ -6,8 +6,10 @@ and adapters see them. All arithmetic in fp32, as the eager gate's."""
 from __future__ import annotations
 
 import torch
+import torch.nn.functional as F
 import triton
 import triton.language as tl
+from torch.autograd.function import once_differentiable
 from triton.language.extra.libdevice import tanh
 
 
@@ -148,6 +150,63 @@ class _GateCombine(torch.autograd.Function):
         return tuple(grad.view(shape) for grad, shape in zip(grads, ctx.shapes, strict=True))
 
 
+def _gate_logits(gate_hidden, forget_weight, message_weight) -> tuple[torch.Tensor, torch.Tensor]:
+    """The two gate projections of the gate's hidden state, each at its weight's dtype."""
+    return (
+        F.linear(gate_hidden, forget_weight),
+        F.linear(gate_hidden.to(message_weight.dtype), message_weight),
+    )
+
+
+class _ProjectedGateCombine(torch.autograd.Function):
+    """:class:`_GateCombine` with the two gate projections inside it. The backward projects the gate's hidden state
+    again, where :class:`_GateCombine` kept both logits: ``[rows, rank]`` kept for two ``[rows, hidden]``. The same
+    two ``F.linear`` calls on the same values, forward and backward, and torch's own gradient of them."""
+
+    @staticmethod
+    def forward(ctx, gate_hidden, forget_weight, message_weight, hidden, message):
+        width = hidden.shape[-1]
+        f, s = (logits.reshape(-1, width) for logits in _gate_logits(gate_hidden, forget_weight, message_weight))
+        h, m = _rows(hidden, width), _rows(message, width)
+        rows = h.shape[0]
+        out = torch.empty((rows, width), device=hidden.device, dtype=torch.float32)
+        block = triton.next_power_of_2(width)
+        _combine_fwd[(rows,)](f, s, h, m, out, h.stride(0), m.stride(0), H=width, BLOCK=block, num_warps=8)
+        ctx.save_for_backward(gate_hidden, forget_weight, message_weight, h, m)
+        ctx.shapes = (hidden.shape, message.shape)
+        return out.view(hidden.shape)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out):
+        gate_hidden, forget_weight, message_weight, h, m = ctx.saved_tensors
+        rows, width = h.shape
+        weights = (forget_weight, message_weight)
+        trained = [weight for weight, needed in zip(weights, ctx.needs_input_grad[1:3], strict=True) if needed]
+        with torch.enable_grad():
+            gate_hidden = gate_hidden.detach().requires_grad_()
+            logits = _gate_logits(
+                gate_hidden,
+                forget_weight if ctx.needs_input_grad[1] else forget_weight.detach(),
+                message_weight if ctx.needs_input_grad[2] else message_weight.detach(),
+            )
+        f, s = (pre.detach().reshape(-1, width) for pre in logits)
+        grads = [torch.empty((rows, width), device=t.device, dtype=t.dtype) for t in (f, s, h, m)]
+        dout = grad_out.reshape(-1, width).contiguous()
+        block = triton.next_power_of_2(width)
+        _combine_bwd[(rows,)](f, s, h, m, dout, *grads, h.stride(0), m.stride(0), H=width, BLOCK=block, num_warps=8)
+        d_logits = [grad.view(pre.shape) for grad, pre in zip(grads[:2], logits, strict=True)]
+        d_hidden, *d_weights = torch.autograd.grad(logits, [gate_hidden, *trained], d_logits)
+        d_weights = iter(d_weights)
+        return (
+            d_hidden,
+            next(d_weights) if ctx.needs_input_grad[1] else None,
+            next(d_weights) if ctx.needs_input_grad[2] else None,
+            grads[2].view(ctx.shapes[0]),
+            grads[3].view(ctx.shapes[1]),
+        )
+
+
 def norm_pair(hidden: torch.Tensor, message: torch.Tensor, eps: float, out_dtype: torch.dtype) -> torch.Tensor:
     """``cat([rms(hidden), rms(message)], -1)`` in ``out_dtype``, each normalized in fp32 without a weight."""
     return _NormPair.apply(hidden, message, eps, out_dtype)
@@ -156,3 +215,10 @@ def norm_pair(hidden: torch.Tensor, message: torch.Tensor, eps: float, out_dtype
 def gate_combine(forget_pre, message_pre, hidden, message) -> torch.Tensor:
     """``(1 - tanh(forget_pre)) hidden + tanh(message_pre) message`` in fp32, the gate logits at any float dtype."""
     return _GateCombine.apply(forget_pre, message_pre, hidden, message)
+
+
+def gate_project_combine(gate_hidden, forget_weight, message_weight, hidden, message) -> torch.Tensor:
+    """:func:`gate_combine` of the two bias-free projections of ``gate_hidden`` (at the forget weight's dtype), which
+    it keeps for the backward in place of both logits. The values and every gradient are those of two ``F.linear``
+    calls into :func:`gate_combine`."""
+    return _ProjectedGateCombine.apply(gate_hidden, forget_weight, message_weight, hidden, message)
