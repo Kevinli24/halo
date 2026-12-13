@@ -103,6 +103,23 @@ def test_the_checkpointing_plan_switch_is_compared_across_ranks(value, expected)
         rank_uniform_env.rank_uniform_settings()
 
 
+@pytest.mark.parametrize(("value", "expected"), [(None, None), ("", None), ("0.93", 0.93)])
+def test_the_checkpointing_plan_budget_is_compared_across_ranks(value, expected):
+    """A rank with another share would checkpoint other layers than its peers."""
+    env = {} if value is None else {"HALO_GRADIENT_CHECKPOINTING_PLAN_BUDGET": value}
+    with patch.dict(os.environ, env):
+        assert rank_uniform_env.rank_uniform_settings()["HALO_GRADIENT_CHECKPOINTING_PLAN_BUDGET"] == expected
+
+
+@pytest.mark.parametrize("value", ["0", "1", "1.2", "-0.5", "0,93", "93%", "nan"])
+def test_a_checkpointing_plan_budget_outside_the_device_is_refused(value):
+    with (
+        patch.dict(os.environ, {"HALO_GRADIENT_CHECKPOINTING_PLAN_BUDGET": value}),
+        pytest.raises(ValueError, match="share of device memory"),
+    ):
+        rank_uniform_env.rank_uniform_settings()
+
+
 def test_ranks_holding_different_parity_probe_modes_are_refused(monkeypatch):
     """The probe forward is collective: 'off' on one rank and 'warn' on another must be named, not passed."""
     per_rank = []

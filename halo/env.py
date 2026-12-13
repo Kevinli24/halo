@@ -131,10 +131,16 @@ def gradient_checkpointing_plan_budget_env() -> float | None:
     """The share of device memory a plan's prediction may fill on a run with no EP group, in place of
     ``DENSE_BUDGET_FRACTION``: a run whose every step has one shape, such as a reference row, holds the peak its
     measured step predicts. Refused outside (0, 1)."""
-    share = env_float("HALO_GRADIENT_CHECKPOINTING_PLAN_BUDGET", None)
-    if share is not None and not 0 < share < 1:
+    raw = env_str("HALO_GRADIENT_CHECKPOINTING_PLAN_BUDGET")
+    if not raw:
+        return None
+    try:
+        share = float(raw)
+    except ValueError:
+        share = float("nan")
+    if not 0 < share < 1:
         raise ValueError(
-            f"HALO_GRADIENT_CHECKPOINTING_PLAN_BUDGET is {share}: set a share of device memory in (0, 1)."
+            f"HALO_GRADIENT_CHECKPOINTING_PLAN_BUDGET is {raw!r}: set a share of device memory in (0, 1), such as 0.9."
         )
     return share
 

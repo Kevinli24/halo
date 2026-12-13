@@ -481,6 +481,9 @@ def test_resolve_policy_takes_the_least_recompute_that_fits_a_reserved_and_non_t
     assert predict_peak(_memory(peak=300), ONCE, CHECKPOINTING_OFF) == 300
     assert plan_budget_bytes(step, 1000, ep_group_size=1) == 850
     assert plan_budget_bytes(step, 1000, ep_group_size=8) == 750
+    # A run's own share replaces the dense one only: an EP group keeps its margin for the hot rank.
+    assert plan_budget_bytes(step, 1000, ep_group_size=1, dense_fraction=0.93) == 930
+    assert plan_budget_bytes(step, 1000, ep_group_size=8, dense_fraction=0.93) == 750
     assert plan_budget_bytes(_memory(non_torch_bytes=100), 1000, ep_group_size=1) == 750
     # 25% fragmentation at the measured step: the device holds reserved bytes, so the allocated budget shrinks.
     assert plan_budget_bytes(_memory(reserved_peak=125), 1000, ep_group_size=1) == 680
