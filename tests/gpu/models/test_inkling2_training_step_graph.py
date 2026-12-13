@@ -1,7 +1,8 @@
 #!/usr/bin/env python
 """The training step graph on the tiny Inkling-2-Mini (fp32, CUDA kernels, EP layers at EP 1): from the same weights
 and the same batches, steps replayed from the two graphs give the eager steps' losses and gradients bit for bit, the
-weights after them included; a batch of another length and a batch with other positions run eagerly and match too."""
+weights after them included; a batch of another length and a batch with other positions run eagerly and match too.
+One step holds one replay, and a changed trainable set or a module hook in the backbone leaves the graph."""
 
 import copy
 
@@ -125,6 +126,70 @@ def check_inference_and_checkpointed_calls_stay_eager() -> None:
     log("  no-grad, eval and checkpointed calls: eager")
 
 
+def _step(model, forwards):
+    """One optimizer step's loss and gradients over ``forwards`` batches, without the update."""
+    model.zero_grad(set_to_none=True)
+    loss = sum(model(input_ids=ids, labels=ids, use_cache=False).loss for ids in forwards)
+    loss.backward()
+    return loss, [None if p.grad is None else p.grad.detach().clone() for p in model.parameters() if p.requires_grad]
+
+
+def check_one_step_holds_one_replay() -> None:
+    eager, graphed, step = _pair()
+    batches = _batches(eager, [TOKENS] * 9)
+    _same(_train(eager, batches[:3]), _train(graphed, batches[:3]))
+    # Two forwards before one backward: the graphs hold the first one's activations, so the second runs eagerly.
+    before = step.replays
+    (loss_a, grads_a), (loss_b, grads_b) = _step(eager, batches[3:5]), _step(graphed, batches[3:5])
+    assert step.replays == before + 1, f"{step.replays - before} of two forwards in one step replayed"
+    assert torch.allclose(loss_a, loss_b, rtol=1e-5), f"two-forward loss {loss_b.item()} against {loss_a.item()}"
+    for a, b in zip(grads_a, grads_b, strict=True):
+        # The two forwards' gradients are summed in another order than autograd's, so equal to rounding only.
+        assert (a is None) == (b is None) and (a is None or torch.allclose(a.float(), b.float(), rtol=2e-2, atol=1e-4))
+    # A second backward through one replayed forward is refused: its activations were used.
+    graphed.zero_grad(set_to_none=True)
+    loss = graphed(input_ids=batches[5], labels=batches[5], use_cache=False).loss
+    loss.backward(retain_graph=True)
+    try:
+        loss.backward()
+    except RuntimeError as error:
+        assert "Training step graph" in str(error), error
+    else:
+        raise AssertionError("a second backward through one replayed forward was not refused")
+    # A replayed forward whose loss is dropped does not hold up the next step.
+    before = step.replays
+    del loss
+    dropped = graphed(input_ids=batches[5], labels=batches[5], use_cache=False).loss
+    del dropped
+    eager.zero_grad(set_to_none=True)
+    graphed.zero_grad(set_to_none=True)
+    _same(_train(eager, batches[6:]), _train(graphed, batches[6:]))
+    assert step.replays == before + 1 + len(batches[6:]), "a dropped loss held up the replays after it"
+    log("  two forwards in one step, a second backward and a dropped loss: eager, refused and not held up")
+
+
+def check_changed_parameters_and_hooks_leave_the_graph() -> None:
+    eager, graphed, step = _pair()
+    batches = _batches(eager, [TOKENS] * 8)
+    _same(_train(eager, batches[:3]), _train(graphed, batches[:3]))
+    captured = step.captured
+    assert captured is not None
+    # A parameter frozen after the capture: the capture is dropped and the next repeated shape is captured afresh.
+    for model in (eager, graphed):
+        next(p for p in model.parameters() if p.requires_grad).requires_grad_(False)
+    _same(_train(eager, batches[3:6]), _train(graphed, batches[3:6]))
+    assert step.captured is not None and step.captured is not captured, "a frozen parameter kept the old capture"
+    # A module hook inside the backbone would run at the capture only, so a backbone with one is never captured.
+    eager, graphed, step = _pair()
+    seen = []
+    handle = next(iter(plan_layers(graphed))).register_forward_hook(lambda *_: seen.append(1))
+    _same(_train(eager, batches[:4]), _train(graphed, batches[:4]))
+    handle.remove()
+    assert step.captured is None and step.refused and "hooks" in step.refused, step.refused
+    assert len(seen) >= 4, "the hook did not run at every step"
+    log("  a frozen parameter: captured afresh; a module hook in the backbone: eager, as refused")
+
+
 @gpu_test_main(exact_world_size=1, prefix="inkling2_training_step_graph", partial_state=False)
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
@@ -132,6 +197,10 @@ def run(ctx) -> dict:
     record_check(checks, "other_shapes_and_positions_run_eagerly", check_other_shapes_and_positions_run_eagerly)
     record_check(
         checks, "inference_and_checkpointed_calls_stay_eager", check_inference_and_checkpointed_calls_stay_eager
+    )
+    record_check(checks, "one_step_holds_one_replay", check_one_step_holds_one_replay)
+    record_check(
+        checks, "changed_parameters_and_hooks_leave_the_graph", check_changed_parameters_and_hooks_leave_the_graph
     )
     return {"checks": checks}
 
