@@ -5,6 +5,7 @@ methods back on the way out."""
 
 from unittest import mock
 
+import pytest
 import torch
 
 from halo.trainers.loop.module_walks import kept_module_walk
@@ -98,3 +99,7 @@ def test_torch_methods_return_on_exit():
         pass
     assert not {"train", "parameters"} & vars(model).keys()
     assert model.train.__func__ is torch.nn.Module.train
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
