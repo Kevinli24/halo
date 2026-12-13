@@ -34,6 +34,7 @@ from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
 from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.segment_markers import positions_restart
+from halo.models.training_step_graph import HOST_READ_FREE_KWARGS_ATTR
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
 from halo.runtime.ranks import is_global_main_process
 
@@ -343,6 +344,36 @@ def _loop_text_model_forward(upstream):
         return upstream(self, *args, **kwargs)
 
     return forward
+
+
+def _host_read_free_kwargs(backbone, kwargs: dict) -> dict:
+    """For :mod:`halo.models.training_step_graph`: the loop backbone's forward reads the device back for its three
+    masks and, once per ``position_ids`` tensor, for the tokens whose convolution taps cross a document start
+    (:func:`crossing_taps`). Here the masks arrive built and the positions as one tensor the caller keeps, which the
+    first forward caches the taps on."""
+    inputs_embeds = kwargs.get("inputs_embeds")
+    tokens = kwargs["input_ids"] if inputs_embeds is None else inputs_embeds
+    position_ids = kwargs.get("position_ids")
+    if position_ids is None:
+        position_ids = torch.arange(tokens.shape[1], device=tokens.device).unsqueeze(0)
+    attention_mask = kwargs.get("attention_mask")
+    if not isinstance(attention_mask, dict):
+        if inputs_embeds is None:
+            with torch.no_grad():
+                inputs_embeds = backbone.embed_tokens(tokens)
+        mask_kwargs = {
+            "config": backbone.config,
+            "inputs_embeds": inputs_embeds,
+            "attention_mask": attention_mask,
+            "cache": None,
+            "position_ids": position_ids,
+        }
+        attention_mask = {
+            "full_attention": inkling2_loop_modeling.create_causal_mask(**mask_kwargs),
+            "sliding_attention": inkling2_loop_modeling.create_sliding_window_causal_mask(**mask_kwargs),
+            "linear_attention": inkling2_loop_modeling.create_recurrent_attention_mask(**mask_kwargs),
+        }
+    return {**kwargs, "position_ids": position_ids, "attention_mask": attention_mask}
 
 
 def crossing_taps(position_ids: torch.Tensor, kernel_size: int) -> tuple[tuple[int, torch.Tensor], ...]:
@@ -699,6 +730,7 @@ def apply_inkling2_patches() -> None:
         patch_layer_forward(message_gate, _message_gate_forward)
         text_model = inkling2_loop_modeling.Inkling2LoopTextModel
         patch_layer_forward(text_model, _loop_text_model_forward(text_model.forward))
+        setattr(text_model, HOST_READ_FREE_KWARGS_ATTR, staticmethod(_host_read_free_kwargs))
     # Declared while a looped layer took its fp32 messages as an input, which the FSDP2 wrap's forward-input cast
     # would have rounded to the run dtype. The layer reads them itself now and the cast changes no text forward
     # (tests/cpu/parallelism/test_fsdp2_inkling2_loop.py). It stays off all the same: with it on, the root would hand

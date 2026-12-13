@@ -1,0 +1,140 @@
+#!/usr/bin/env python
+"""The training step graph on the tiny Inkling-2-Mini (fp32, CUDA kernels, EP layers at EP 1): from the same weights
+and the same batches, steps replayed from the two graphs give the eager steps' losses and gradients bit for bit, the
+weights after them included; a batch of another length and a batch with other positions run eagerly and match too."""
+
+import copy
+
+import torch
+
+from halo.distributed.expert_parallel.parallelize import apply_ep_layers
+from halo.distributed.parallelism_config import ParallelismConfig
+from halo.model_loading.model_preparation import apply_family_patches
+from halo.models.attention.inkling2_relative_flex import register_inkling2_relative_flex
+from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing
+from halo.models.gradient_checkpointing_plan import CHECKPOINTING_OFF, apply_checkpointing_policy, plan_layers
+from halo.models.training_step_graph import WARMUP_CALLS, TrainingStepGraph
+from tests.common.harness import gpu_test_main, record_check
+from tests.common.inkling2 import excite_messages
+from tests.common.rank_log import log
+from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
+
+DEV = "cuda"
+TOKENS, STEPS, LEARNING_RATE = 96, 8, 0.05
+
+
+def _model():
+    torch.manual_seed(0)
+    model = tiny_family_model(TINY_MOE_FAMILIES["inkling2_loop_text"])
+    excite_messages(model)
+    attn = register_inkling2_relative_flex()
+    apply_family_patches(model.config, attn)
+    model.config._attn_implementation = attn
+    model = apply_ep_layers(model.to(DEV, torch.bfloat16).train(), ParallelismConfig().ep_config())
+    # The LoRA recipe's shape: the experts frozen, the attention projections trained.
+    for name, parameter in model.named_parameters():
+        parameter.requires_grad_("self_attn" in name)
+    # As a planned run that fits without recompute: checkpointing wired, no layer checkpointed.
+    enable_scoped_gradient_checkpointing(model, gradient_checkpointing_kwargs={"use_reentrant": True})
+    apply_checkpointing_policy(model, CHECKPOINTING_OFF)
+    return model
+
+
+def _batches(model, lengths):
+    generator = torch.Generator().manual_seed(1)
+    return [torch.randint(3, model.config.unpadded_vocab_size, (1, n), generator=generator).to(DEV) for n in lengths]
+
+
+def _train(model, batches, positions=None):
+    """Plain SGD steps; each step's loss, gradients and the weights after it."""
+    parameters = [p for p in model.parameters() if p.requires_grad]
+    history = []
+    for index, ids in enumerate(batches):
+        model.zero_grad(set_to_none=True)
+        extra = {} if positions is None or positions[index] is None else {"position_ids": positions[index]}
+        loss = model(input_ids=ids, labels=ids, use_cache=False, **extra).loss
+        loss.backward()
+        grads = [None if p.grad is None else p.grad.detach().clone() for p in parameters]
+        with torch.no_grad():
+            for p in parameters:
+                if p.grad is not None:
+                    p.add_(p.grad, alpha=-LEARNING_RATE)
+        history.append((loss.item(), grads, [p.detach().clone() for p in parameters]))
+    return history
+
+
+def _same(eager, graphed) -> None:
+    for step, ((loss_a, grads_a, weights_a), (loss_b, grads_b, weights_b)) in enumerate(
+        zip(eager, graphed, strict=True)
+    ):
+        assert loss_a == loss_b, f"step {step + 1}: loss {loss_b!r} against the eager {loss_a!r}"
+        for a, b in zip(grads_a, grads_b, strict=True):
+            assert (a is None) == (b is None) and (a is None or torch.equal(a, b)), (
+                f"step {step + 1}: a gradient moved"
+            )
+        assert all(torch.equal(a, b) for a, b in zip(weights_a, weights_b, strict=True)), f"step {step + 1}: weights"
+
+
+def _pair():
+    eager = _model()
+    graphed = copy.deepcopy(eager)
+    layers = plan_layers(graphed)
+    step = TrainingStepGraph(graphed.model, lambda: not any(layer.gradient_checkpointing for layer in layers))
+    step.install()
+    return eager, graphed, step
+
+
+def check_replayed_steps_match_eager() -> None:
+    eager, graphed, step = _pair()
+    batches = _batches(eager, [TOKENS] * STEPS)
+    _same(_train(eager, batches), _train(graphed, batches))
+    assert step.refused is None, step.refused
+    assert step.replays == STEPS - WARMUP_CALLS, f"{step.replays} replays of {STEPS} steps"
+    log(f"  {step.replays} replayed steps of {STEPS}: losses, gradients and weights bit for bit")
+
+
+def check_other_shapes_and_positions_run_eagerly() -> None:
+    eager, graphed, step = _pair()
+    lengths = [TOKENS] * 4 + [TOKENS // 2, TOKENS, TOKENS, TOKENS]
+    batches = _batches(eager, lengths)
+    # Step 7 holds two packed documents: its positions restart, so its convolution taps differ from the captured ones.
+    packed = torch.cat([torch.arange(TOKENS // 3), torch.arange(TOKENS - TOKENS // 3)])[None].to(DEV)
+    positions = [None] * 6 + [packed, None]
+    _same(_train(eager, batches, positions), _train(graphed, batches, positions))
+    assert step.refused is None, step.refused
+    # After the warm-up every step replays but 5 (shorter) and 7 (positions given), which are eager.
+    assert step.replays == len(lengths) - WARMUP_CALLS - 2, f"{step.replays} replays"
+    log(f"  a shorter batch and a packed batch ran eagerly between {step.replays} replays, all bit for bit")
+
+
+def check_inference_and_checkpointed_calls_stay_eager() -> None:
+    _, graphed, step = _pair()
+    ids = _batches(graphed, [TOKENS])[0]
+    with torch.no_grad():
+        for _ in range(WARMUP_CALLS + 2):
+            graphed(input_ids=ids, use_cache=False)
+    graphed.eval()
+    graphed(input_ids=ids, use_cache=False)
+    graphed.train()
+    assert step.calls == 0 and step.captured is None, "a call without gradients or in eval mode was counted"
+    layers = plan_layers(graphed)
+    layers[0].gradient_checkpointing = True
+    for _ in range(WARMUP_CALLS + 2):
+        graphed(input_ids=ids, labels=ids, use_cache=False).loss.backward()
+    assert step.calls == 0 and step.captured is None, "a step with a checkpointed layer was captured"
+    log("  no-grad, eval and checkpointed calls: eager")
+
+
+@gpu_test_main(exact_world_size=1, prefix="inkling2_training_step_graph", partial_state=False)
+def run(ctx) -> dict:
+    checks: dict[str, bool] = {}
+    record_check(checks, "replayed_steps_match_eager", check_replayed_steps_match_eager)
+    record_check(checks, "other_shapes_and_positions_run_eagerly", check_other_shapes_and_positions_run_eagerly)
+    record_check(
+        checks, "inference_and_checkpointed_calls_stay_eager", check_inference_and_checkpointed_calls_stay_eager
+    )
+    return {"checks": checks}
+
+
+if __name__ == "__main__":
+    run()

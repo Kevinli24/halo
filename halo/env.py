@@ -139,6 +139,15 @@ def gradient_checkpointing_plan_budget_env() -> float | None:
     return share
 
 
+def training_step_graph_env() -> str | None:
+    """``auto`` replays a single-GPU run's backbone forward and backward from CUDA graphs on the steps that allow it
+    (:mod:`halo.models.training_step_graph`). Any other value but ``off`` is refused."""
+    mode = env_str("HALO_TRAINING_STEP_GRAPH")
+    if mode not in (None, "off", "auto"):
+        raise ValueError(f"HALO_TRAINING_STEP_GRAPH is {mode!r}: set it to 'auto' or 'off'.")
+    return mode
+
+
 def weight_sync_gather_ahead() -> int:
     """EP layers whose expert gather the RL weight sync issues ahead of the one being forwarded; ``0`` is in turn."""
     return env_non_negative_int("HALO_WEIGHT_SYNC_GATHER_AHEAD", 1)
