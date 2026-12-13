@@ -186,10 +186,13 @@ def candidate_policies(num_layers: int) -> list[int]:
     return [*policies, 1]
 
 
-def plan_budget_bytes(step: StepMemory, total_device_bytes: int, ep_group_size: int) -> int:
+def plan_budget_bytes(
+    step: StepMemory, total_device_bytes: int, ep_group_size: int, dense_fraction: float | None = None
+) -> int:
     """The budget fraction net of the memory outside the allocator, scaled by the measured allocated-to-reserved ratio,
-    since the device holds what the allocator reserves, fragmentation included."""
-    fraction = EP_BUDGET_FRACTION if ep_group_size > 1 else DENSE_BUDGET_FRACTION
+    since the device holds what the allocator reserves, fragmentation included. ``dense_fraction`` is the run's own
+    share where no EP group moves the peak (``HALO_GRADIENT_CHECKPOINTING_PLAN_BUDGET``)."""
+    fraction = EP_BUDGET_FRACTION if ep_group_size > 1 else dense_fraction or DENSE_BUDGET_FRACTION
     device_share = int(total_device_bytes * fraction) - step.non_torch_bytes
     return device_share * step.peak // max(step.reserved_peak, step.peak)
 

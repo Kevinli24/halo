@@ -19,6 +19,7 @@ from halo.distributed.expert_parallel.deepep.settings import (
 from halo.distributed.grad_reduce import GRAD_BUCKET_MB
 from halo.env import (
     fs_probe_timeout,
+    gradient_checkpointing_plan_budget_env,
     gradient_checkpointing_plan_env,
     nccl_timeout,
     store_timeout,
@@ -57,6 +58,7 @@ def rank_uniform_settings() -> dict[str, object]:
         "HALO_FLEX_SLIDING": flex_sliding_enabled(),
         "HALO_FP32_MATMUL_PRECISION": resolved_float32_matmul_precision(),
         "HALO_GRADIENT_CHECKPOINTING_PLAN": gradient_checkpointing_plan_env(),
+        "HALO_GRADIENT_CHECKPOINTING_PLAN_BUDGET": gradient_checkpointing_plan_budget_env(),
         "HALO_WEIGHT_SYNC_GATHER_AHEAD": weight_sync_gather_ahead(),
         "HALO_WEIGHT_SYNC_PARITY_PROBE": resolve_parity_probe_mode(),
     }
@@ -83,7 +85,8 @@ def agree_rank_uniform_env() -> None:
         "FLASH_ATTENTION_DETERMINISTIC which attention backend a head_dim-256 model loads (FA4 or its "
         "fallback), HALO_FLEX_SLIDING which one an SDPA run of a sliding-window model loads, "
         "HALO_FP32_MATMUL_PRECISION whether a rank's fp32 matmuls round through TF32, "
-        "HALO_GRADIENT_CHECKPOINTING_PLAN whether a rank plans its checkpointing, "
+        "HALO_GRADIENT_CHECKPOINTING_PLAN whether a rank plans its checkpointing and "
+        "HALO_GRADIENT_CHECKPOINTING_PLAN_BUDGET against which share of its device, "
         "HALO_WEIGHT_SYNC_GATHER_AHEAD the order in which the RL weight sync issues its expert gathers, "
         "HALO_WEIGHT_SYNC_PARITY_PROBE whether a rank runs the first push's probe forward, and the rest are wire "
         "parameters shared by both ends of the all-to-all.",

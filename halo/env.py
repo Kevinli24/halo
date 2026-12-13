@@ -127,6 +127,18 @@ def gradient_checkpointing_plan_env() -> str | None:
     return plan
 
 
+def gradient_checkpointing_plan_budget_env() -> float | None:
+    """The share of device memory a plan's prediction may fill on a run with no EP group, in place of
+    ``DENSE_BUDGET_FRACTION``: a run whose every step has one shape, such as a reference row, holds the peak its
+    measured step predicts. Refused outside (0, 1)."""
+    share = env_float("HALO_GRADIENT_CHECKPOINTING_PLAN_BUDGET", None)
+    if share is not None and not 0 < share < 1:
+        raise ValueError(
+            f"HALO_GRADIENT_CHECKPOINTING_PLAN_BUDGET is {share}: set a share of device memory in (0, 1)."
+        )
+    return share
+
+
 def weight_sync_gather_ahead() -> int:
     """EP layers whose expert gather the RL weight sync issues ahead of the one being forwarded; ``0`` is in turn."""
     return env_non_negative_int("HALO_WEIGHT_SYNC_GATHER_AHEAD", 1)

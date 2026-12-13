@@ -18,6 +18,7 @@ from transformers import TrainerCallback
 from halo.checkpoint.atomic import staged_file
 from halo.checkpoint.format import RUN_PLAN_FILE
 from halo.distributed.parallelism_config import ParallelismConfig
+from halo.env import gradient_checkpointing_plan_budget_env
 from halo.hardware import detect_gpu_model
 from halo.models.gradient_checkpointing import in_backward_pass
 from halo.models.gradient_checkpointing_plan import (
@@ -347,7 +348,9 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
         # Joined before the reduce: a rank raising alone would strand its peers in it.
         reject_across_ranks(self._unusable_reading(reading), "The checkpointing plan's measurement")
         world = step_memory_across_ranks(reading)
-        budget = plan_budget_bytes(world, self.total_device_bytes, self.context.ep_group_size)
+        budget = plan_budget_bytes(
+            world, self.total_device_bytes, self.context.ep_group_size, gradient_checkpointing_plan_budget_env()
+        )
         # COLLECTIVE: unpacked rows relax only when every rank measured its largest micro-batch.
         shape = self.context.full_step_shape
         if shape is None or rank_min([int(probe.ran_only(shape))])[0]:
