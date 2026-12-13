@@ -1,41 +1,51 @@
-"""Launches an already compiled Triton kernel without most of Triton's per-call front end.
-
-``kernel[grid](*args)`` reads its knobs, runs its hooks, binds and specializes the arguments, renders its options to a
-string for the cache key, checks every global the kernel uses and only then launches: tens of microseconds of Python a
-call. A looped decoder at a short sequence launches close to two thousand kernels a step, and at that size the GPU
-waits on the CPU, so the front end is step time. :func:`install` keeps Triton's own binder and specialization, so a
-call maps to the same compiled kernel as before, and launches a kernel it has already seen directly. A call with a
-callable grid, a pre-run hook, a pipeline inspection hook or a key it cannot hash takes Triton's path unchanged. A
-global a kernel was compiled against is not checked again once that kernel has launched."""
+"""The direct launch of an already compiled Triton kernel: ``kernel[grid](*args)`` without most of Triton's per-call
+front end (knob reads, hooks, the options rendered to a string for the cache key), which is step time where a looped
+decoder launches some two thousand kernels a step. Triton's own binder and specialization pick the kernel, so a call
+maps to the same compiled kernel as before, and Triton's kernel cache stays the owner of every kernel launched."""
 
 from triton import knobs
 from triton.runtime import driver
 from triton.runtime.jit import JITFunction
 
-# The binder's place in ``JITFunction.device_caches[device]``: kernel cache, key cache, target, backend, binder.
-BINDER = 4
+# Places in ``JITFunction.device_caches[device]``: kernel cache, key cache, target, backend, binder.
+KERNEL_CACHE, BINDER = 0, 4
+# On a JITFunction: per device, Triton's kernel cache the launched kernels came from, and those kernels by key.
+_LAUNCHED = "_halo_launched"
+_MISSING = object()
+
+
+def launched_kernels(function: JITFunction) -> int:
+    """How many compiled kernels of ``function`` the direct path holds, over all devices."""
+    return sum(len(table) for _, table in function.__dict__.get(_LAUNCHED, {}).values())
 
 
 def _launch(function: JITFunction, grid, args: tuple, kwargs: dict):
+    """One launch. A callable grid, a pre-run hook, a pipeline inspection hook, a key that cannot be hashed and a
+    kernel not launched before take Triton's path unchanged; so does a kernel one of whose globals moved since it
+    compiled, which Triton refuses."""
     if callable(grid) or function.pre_run_hooks or knobs.runtime.add_stages_inspection_hook is not None:
         return function.run(*args, grid=grid, warmup=False, **kwargs)
     device = driver.active.get_current_device()
+    caches = function.device_caches[device]
     # The two options Triton's ``run`` adds before it binds, so the options, and with them the key, are its own.
     debug = kwargs.get("debug", function.debug) or knobs.runtime.debug
     mode = knobs.compilation.instrumentation_mode
-    bound, specialization, options = function.device_caches[device][BINDER](
-        *args, **{**kwargs, "debug": debug, "instrumentation_mode": mode}
-    )
-    compiled = function.__dict__.setdefault("_halo_launched", {})
+    bound, specialization, options = caches[BINDER](*args, **{**kwargs, "debug": debug, "instrumentation_mode": mode})
+    launched = function.__dict__.setdefault(_LAUNCHED, {})
+    owner, table = launched.get(device, (None, None))
+    if owner is not caches[KERNEL_CACHE]:  # cleared or rebuilt: Triton compiles again, and so its count stays true
+        table = {}
+        launched[device] = (caches[KERNEL_CACHE], table)
     try:
-        key = (device, tuple(specialization), tuple(options.items()))
-        kernel = compiled.get(key)
+        key = (tuple(specialization), tuple(options.items()))
+        kernel = table.get(key)
     except TypeError:  # an unhashable constexpr or option
         return function.run(*args, grid=grid, warmup=False, **kwargs)
-    if kernel is None:
+    moved = any(scope.get(name, _MISSING) != value for (name, _), (value, scope) in function.used_global_vals.items())
+    if kernel is None or moved:
         kernel = function.run(*args, grid=grid, warmup=False, **kwargs)
         if kernel is not None:
-            compiled[key] = kernel
+            table[key] = kernel
         return kernel
     stream = driver.active.get_current_stream(device)
     size = len(grid)
@@ -62,6 +72,6 @@ def _getitem(self: JITFunction, grid):
     return launch
 
 
-def install() -> None:
+def patch_triton_launch() -> None:
     """Idempotent: ``kernel[grid]`` of every Triton kernel in this process launches through :func:`_launch`."""
     JITFunction.__getitem__ = _getitem
