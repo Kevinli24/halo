@@ -45,7 +45,13 @@ def check_launches_match_triton() -> None:
     assert JITFunction.__getitem__ is _getitem, "patch_triton_launch did not install the launch path"
     torch.manual_seed(0)
     base = torch.randn(4096 + 8, device="cuda", dtype=torch.float32)
-    cases = 0
+    cases, triton_runs = 0, []
+    upstream = JITFunction.run
+
+    def counted(self, *args, **kwargs):
+        triton_runs.append(self)
+        return upstream(self, *args, **kwargs)
+
     for repeat in range(3):  # the first pass compiles, the later ones launch kernels the path has seen
         for offset in (0, 1):  # a pointer on and off a 16-byte boundary
             for n, step in ((1, 1), (16, 1), (33, 1), (48, 2), (1000, 1), (1024, 4)):
@@ -53,10 +59,14 @@ def check_launches_match_triton() -> None:
                     x = base[offset:]
                     out = torch.zeros(n, device="cuda", dtype=torch.float32)
                     grid = (triton.cdiv(n, block),)
-                    if shift:
-                        _scale_add[grid](x, out, n, step, 1.5, BLOCK=block, SHIFT=shift)
-                    else:
-                        _scale_add[grid](x, out, n, step, scale=1.5, BLOCK=block)
+                    JITFunction.run = counted
+                    try:
+                        if shift:
+                            _scale_add[grid](x, out, n, step, 1.5, BLOCK=block, SHIFT=shift)
+                        else:
+                            _scale_add[grid](x, out, n, step, scale=1.5, BLOCK=block)
+                    finally:
+                        JITFunction.run = upstream
                     assert torch.equal(out, _reference(x, n, step, 1.5, block, shift)), (
                         f"repeat {repeat} offset {offset} n {n} step {step} block {block} shift {shift}"
                     )
@@ -64,7 +74,14 @@ def check_launches_match_triton() -> None:
     assert launched_kernels(_scale_add) == _compiled(_scale_add), (
         f"the direct path holds {launched_kernels(_scale_add)} kernels, Triton compiled {_compiled(_scale_add)}"
     )
-    log(f"  {cases} launches bit for bit, {_compiled(_scale_add)} specializations on both paths")
+    # Only a kernel the path had not seen goes through Triton's ``run``: every later launch is the direct one.
+    assert len(triton_runs) == _compiled(_scale_add), (
+        f"{len(triton_runs)} launches took Triton's run for {_compiled(_scale_add)} compiled kernels"
+    )
+    log(
+        f"  {cases} launches bit for bit, {_compiled(_scale_add)} specializations on both paths, "
+        f"{cases - len(triton_runs)} launched directly"
+    )
 
 
 def check_a_cleared_cache_compiles_again() -> None:

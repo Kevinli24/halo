@@ -1,12 +1,18 @@
-"""The direct launch of an already compiled Triton kernel: ``kernel[grid](*args)`` without most of Triton's per-call
-front end (knob reads, hooks, the options rendered to a string for the cache key), which is step time where a looped
-decoder launches some two thousand kernels a step. Triton's own binder and specialization pick the kernel, so a call
-maps to the same compiled kernel as before, and Triton's kernel cache stays the owner of every kernel launched."""
+"""The direct launch of an already compiled Triton kernel: ``kernel[grid](*args)`` without rendering the options to a
+string for Triton's cache key at every call, which is step time where a looped decoder launches some two thousand
+kernels a step. Triton's own binder and specialization pick the kernel, so a call maps to the same compiled kernel as
+before, and Triton's kernel cache stays the owner of every kernel launched."""
 
+import logging
+
+import triton
 from triton import knobs
 from triton.runtime import driver
 from triton.runtime.jit import JITFunction
 
+logger = logging.getLogger(__name__)
+# The launch below follows ``JITFunction.run`` of this Triton series: its cache layout, its binder and its kernel key.
+TRITON_SERIES = "3.6."
 # Places in ``JITFunction.device_caches[device]``: kernel cache, key cache, target, backend, binder.
 KERNEL_CACHE, BINDER = 0, 4
 # On a JITFunction: per device, Triton's kernel cache the launched kernels came from, and those kernels by key.
@@ -73,5 +79,11 @@ def _getitem(self: JITFunction, grid):
 
 
 def patch_triton_launch() -> None:
-    """Idempotent: ``kernel[grid]`` of every Triton kernel in this process launches through :func:`_launch`."""
+    """Idempotent: ``kernel[grid]`` of every Triton kernel in this process launches through :func:`_launch`. On
+    another Triton series the launch stays Triton's own, with a warning."""
+    if not triton.__version__.startswith(TRITON_SERIES):
+        logger.warning(
+            f"Direct Triton launch: left out, as it follows Triton {TRITON_SERIES}x and this is {triton.__version__}."
+        )
+        return
     JITFunction.__getitem__ = _getitem
