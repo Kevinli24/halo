@@ -11,10 +11,17 @@ import torch
 
 from halo.env import training_step_graph_env
 from halo.models import training_step_graph
-from halo.models.training_step_graph import _same, _shape_of, _snapshot, step_graph_refusal
+from halo.models.training_step_graph import (
+    TrainingStepGraph,
+    _only_marks,
+    _same,
+    _shape_of,
+    _snapshot,
+    step_graph_refusal,
+)
 
 
-@pytest.mark.parametrize(("value", "expected"), [(None, None), ("auto", "auto"), ("off", "off")])
+@pytest.mark.parametrize(("value", "expected"), [(None, None), ("", None), ("auto", "auto"), ("off", "off")])
 def test_the_switch_takes_auto_or_off(value, expected):
     with patch.dict(os.environ, {} if value is None else {"HALO_TRAINING_STEP_GRAPH": value}):
         os.environ.pop("HALO_TRAINING_STEP_GRAPH", None) if value is None else None
@@ -52,6 +59,44 @@ def test_a_call_is_compared_with_the_capture_by_content():
     assert not _same({"mask": {"full": torch.ones(1, 5)}, "flags": [True, 3], "name": "x"}, held)
     assert not _same({"mask": {"full": torch.ones(1, 4)}, "flags": [True, 4], "name": "x"}, held)
     assert not _same(None, torch.ones(1)) and _same(None, None) and not _same(1, True)
+
+
+def test_only_the_transformers_marking_forward_hook_is_let_through():
+    def make_inputs_require_grads(module, input, output):
+        output.requires_grad_(True)
+
+    assert not _only_marks("_forward_hooks", make_inputs_require_grads)  # the name alone, from another module
+    make_inputs_require_grads.__module__ = "transformers.modeling_utils"
+    assert _only_marks("_forward_hooks", make_inputs_require_grads)
+    assert not _only_marks("_forward_pre_hooks", make_inputs_require_grads)
+    assert not _only_marks("_forward_hooks", lambda *_: None)
+
+
+class _Backbone(torch.nn.Module):
+    _halo_host_read_free_kwargs = staticmethod(lambda backbone, kwargs: kwargs)
+
+    def __init__(self):
+        super().__init__()
+        self.linear = torch.nn.Linear(2, 2)
+
+    def forward(self, input_ids=None, use_cache=None):
+        return self.linear(input_ids)
+
+
+def test_each_reason_a_training_step_runs_eagerly_is_logged_once(caplog):
+    backbone = _Backbone().train()
+    step = TrainingStepGraph(backbone, lambda: False)
+    step.install()
+    caplog.set_level("INFO", logger="halo.models.training_step_graph")
+    for _ in range(3):
+        backbone(input_ids=torch.ones(1, 2))  # a CPU input
+        backbone(torch.ones(1, 2))  # a positional input
+    with torch.no_grad():
+        backbone(input_ids=torch.ones(1, 2))  # inference: not a training step, so no reason
+    assert step.eager_reasons == {"the call does not pass one CUDA input by name"}
+    assert step.calls == 0 and step.captured is None
+    said = [record.getMessage() for record in caplog.records if "runs eagerly" in record.getMessage()]
+    assert len(said) <= 1, said
 
 
 def test_two_calls_share_a_shape_by_names_shapes_and_dtypes():

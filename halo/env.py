@@ -147,8 +147,8 @@ def gradient_checkpointing_plan_budget_env() -> float | None:
 
 def training_step_graph_env() -> str | None:
     """``auto`` replays a single-GPU run's backbone forward and backward from CUDA graphs on the steps that allow it
-    (:mod:`halo.models.training_step_graph`). Any other value but ``off`` is refused."""
-    mode = env_str("HALO_TRAINING_STEP_GRAPH")
+    (:mod:`halo.models.training_step_graph`). Any other value but ``off`` is refused; blank reads as unset."""
+    mode = env_str("HALO_TRAINING_STEP_GRAPH") or None
     if mode not in (None, "off", "auto"):
         raise ValueError(f"HALO_TRAINING_STEP_GRAPH is {mode!r}: set it to 'auto' or 'off'.")
     return mode

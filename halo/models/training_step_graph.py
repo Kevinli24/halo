@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import torch
+from torch.utils.hooks import RemovableHandle
 
 from halo.models.gradient_checkpointing_plan import plan_layers
 from halo.models.introspection.module_tree import backbone_with_layers
@@ -33,8 +34,15 @@ HOST_READ_FREE_KWARGS_ATTR = "_halo_host_read_free_kwargs"
 REPLAYED_INPUTS = ("input_ids", "inputs_embeds")
 _EAGER_ONLY_KWARGS = ("cache", "past_key_values")
 _HOOK_TABLES = ("_forward_hooks", "_forward_pre_hooks", "_backward_hooks", "_backward_pre_hooks")
-# transformers' ``enable_input_require_grads`` hook on the input embeddings: it marks their output and computes nothing.
-_MARKING_HOOKS = frozenset({"make_inputs_require_grads"})
+# transformers' ``enable_input_require_grads`` forward hook on the input embeddings, by module and name: it marks their
+# output and computes nothing.
+_MARKING_HOOK = ("transformers.modeling_utils", "make_inputs_require_grads")
+
+
+def _only_marks(table: str, hook: Any) -> bool:
+    return table == "_forward_hooks" and (getattr(hook, "__module__", None), getattr(hook, "__name__", None)) == (
+        _MARKING_HOOK
+    )
 
 
 def _feeds_trainable(tensor: torch.Tensor) -> bool:
@@ -115,13 +123,17 @@ class _Captured:
     parameters: list[torch.nn.Parameter]
     storage: list[int]
     gradients: tuple[torch.Tensor | None, ...]
+    # The backbone's parameters that were not trained at the capture, and torch's hook handle count then.
+    frozen: list[torch.nn.Parameter]
+    handles: int
     # The replay whose activations the graphs hold, and the node that may still send its backward.
     replay: int = 0
     awaited: Callable[[], _Awaited | None] | None = None
 
     def backward(self, replay: int, grad: torch.Tensor) -> None:
         """Replays the backward graph on the gradient the loss sends and hands each parameter its gradient. One that
-        already holds another step's gradient (an eager forward of the same step) gets the sum, as autograd gives."""
+        already holds a gradient (an eager forward of the same step, or an earlier replay's that was not cleared) gets
+        the sum, as autograd gives. The gradient handed out is the graphs' own memory until the next replay."""
         if replay != self.replay or self.awaited is None:
             raise RuntimeError(
                 "Training step graph: a replayed forward was sent a backward after its activations were used or "
@@ -135,17 +147,25 @@ class _Captured:
             if gradient is None:
                 continue
             held = parameter.grad
-            parameter.grad = gradient if held is None or held is gradient else held + gradient
+            parameter.grad = gradient if held is None else held + gradient
+
+    def keep_held_gradients(self) -> None:
+        """A gradient an earlier replay handed out and that is still held lives in the graphs' memory, which the next
+        replay writes over: it moves to memory of its own first."""
+        for parameter, gradient in zip(self.parameters, self.gradients, strict=True):
+            if gradient is not None and parameter.grad is gradient:
+                parameter.grad = gradient.clone()
 
     def awaits_backward(self) -> bool:
         return self.awaited is not None and self.awaited() is not None
 
     def intact(self) -> bool:
-        """Whether the trained parameters are still the captured ones, in the captured memory and still trained."""
+        """Whether the trained parameters are still the captured ones, in the captured memory and still trained, and
+        no parameter that was frozen at the capture is trained now."""
         return all(
             module._parameters.get(name) is parameter and parameter.requires_grad and parameter.data_ptr() == pointer
             for (module, name), parameter, pointer in zip(self.slots, self.parameters, self.storage, strict=True)
-        )
+        ) and not any(parameter.requires_grad for parameter in self.frozen)
 
 
 class _GraphBoundary(torch.autograd.Function):
@@ -178,6 +198,7 @@ class TrainingStepGraph:
         self.replays = 0
         self.captured: _Captured | None = None
         self.refused: str | None = None
+        self.eager_reasons: set[str] = set()
         self._shape: tuple | None = None
         self._streak = 0
         self._misses = 0
@@ -192,7 +213,7 @@ class TrainingStepGraph:
         backbone.forward = forward
 
     def __call__(self, *args, **kwargs):
-        if self.refused is not None or args or not self._takes(kwargs):
+        if self.refused is not None or not self._takes(args, kwargs):
             return self.upstream(*args, **kwargs)
         self.calls += 1
         if self.captured is None:
@@ -212,13 +233,17 @@ class TrainingStepGraph:
         elif not self.captured.intact():
             self._release("the trained parameters changed")
             return self.upstream(**kwargs)
+        elif self._hooked_since_capture():
+            return self.upstream(**kwargs)
         elif not self._matches(kwargs):
+            self._eager("its inputs differ from the captured step's")
             self._misses += 1
             if self._misses >= RELEASE_AFTER_MISSES:
                 self._release(f"{self._misses} steps in a row were unlike the captured one")
             return self.upstream(**kwargs)
         if self.captured.awaits_backward():
             # The graphs hold the activations of a forward whose backward is still to come.
+            self._eager("the graphs still hold a forward whose backward has not run")
             return self.upstream(**kwargs)
         self._misses = 0
         return self._replay(kwargs)
@@ -232,19 +257,41 @@ class TrainingStepGraph:
         logger.info(f"Training step graph: the capture is dropped, as {reason}.")
         self.captured, self._shape, self._streak, self._misses = None, None, 0, 0
 
-    def _takes(self, kwargs: dict[str, Any]) -> bool:
+    def _eager(self, reason: str) -> None:
+        """Says once per reason why a training step was not served from the graphs."""
+        if reason not in self.eager_reasons:
+            self.eager_reasons.add(reason)
+            logger.info(f"Training step graph: a training step runs eagerly, as {reason} (said once per reason).")
+
+    def _hooked_since_capture(self) -> bool:
+        """A hook registered anywhere since the capture moves torch's handle count: the backbone is read again, and
+        one that now carries a hook or an active dropout leaves the graphs for good."""
+        if self.captured.handles == RemovableHandle.next_id:
+            return False
+        self.captured.handles = RemovableHandle.next_id
+        if reason := self._capture_refusal():
+            self.captured = None
+            self._refuse(reason)
+            return True
+        return False
+
+    def _takes(self, args: tuple, kwargs: dict[str, Any]) -> bool:
+        """Whether the call is a training step the graphs can serve. Inference is not one and is not logged."""
+        if not (self.backbone.training and torch.is_grad_enabled()):
+            return False
         replayed = [kwargs[name] for name in REPLAYED_INPUTS if kwargs.get(name) is not None]
-        return (
-            self.backbone.training
-            and torch.is_grad_enabled()
-            and len(replayed) == 1
-            and torch.is_tensor(replayed[0])
-            and replayed[0].is_cuda
-            and not kwargs.get("use_cache")
-            and all(kwargs.get(name) is None for name in _EAGER_ONLY_KWARGS)
-            and self.eligible()
-            and not _feeds_trainable(replayed[0])
-        )
+        if args or len(replayed) != 1 or not torch.is_tensor(replayed[0]) or not replayed[0].is_cuda:
+            reason = "the call does not pass one CUDA input by name"
+        elif kwargs.get("use_cache") or any(kwargs.get(name) is not None for name in _EAGER_ONLY_KWARGS):
+            reason = "the call asks for a cache"
+        elif not self.eligible():
+            reason = "a layer is checkpointed"
+        elif _feeds_trainable(replayed[0]):
+            reason = "a gradient through the backbone's input reaches trained weights outside it"
+        else:
+            return True
+        self._eager(reason)
+        return False
 
     def _capture_refusal(self) -> str | None:
         """What the backbone holds, now that adapters are in place, that a replay would not run again."""
@@ -256,9 +303,7 @@ class TrainingStepGraph:
             hooked = [
                 table
                 for table in _HOOK_TABLES
-                if any(
-                    getattr(hook, "__name__", None) not in _MARKING_HOOKS for hook in getattr(module, table).values()
-                )
+                if any(not _only_marks(table, hook) for hook in getattr(module, table).values())
             ]
             if hooked:
                 return f"{type(module).__name__} in the backbone carries module hooks ({', '.join(hooked)})"
@@ -277,6 +322,9 @@ class TrainingStepGraph:
             if parameter is not None and parameter.requires_grad
         ]
         parameters = [module._parameters[name] for module, name in slots]
+        if not parameters:
+            return "the backbone has no trained parameter"
+        frozen = [parameter for parameter in self.backbone.parameters() if not parameter.requires_grad]
         # Once eagerly on the captured tensors: caches keyed on them fill here, where a device read is allowed, and
         # the eager backward names the parameters a gradient reaches.
         output = self.upstream(**prepared)
@@ -331,6 +379,8 @@ class TrainingStepGraph:
             parameters,
             [parameter.data_ptr() for parameter in parameters],
             gradients,
+            frozen,
+            RemovableHandle.next_id,
         )
 
     def _matches(self, kwargs: dict[str, Any]) -> bool:
@@ -353,9 +403,11 @@ class TrainingStepGraph:
 
     def _replay(self, kwargs: dict[str, Any]):
         captured = self.captured
-        for name in REPLAYED_INPUTS:
-            if name in captured.inputs:
-                captured.inputs[name].copy_(kwargs[name])
+        captured.keep_held_gradients()
+        with torch.no_grad():  # a marked input would chain every step's copy to the captured tensor
+            for name in REPLAYED_INPUTS:
+                if name in captured.inputs:
+                    captured.inputs[name].copy_(kwargs[name])
         captured.forward_graph.replay()
         self.replays += 1
         captured.replay += 1
@@ -394,9 +446,11 @@ def install_training_step_graph(
         logger.warning(f"Training step graph: steps stay eager, as {reason}.")
         return None
     layers = plan_layers(model)
-    step = TrainingStepGraph(
-        backbone_with_layers(base_transformers_model(model)),
-        lambda: not any(layer.gradient_checkpointing for layer in layers),
-    )
+    backbone = backbone_with_layers(base_transformers_model(model))
+    step = TrainingStepGraph(backbone, lambda: not any(layer.gradient_checkpointing for layer in layers))
     step.install()
+    logger.info(
+        f"Training step graph: on for {type(backbone).__name__}. A step is captured once {WARMUP_CALLS + 1} in a row "
+        "have one shape and no layer is checkpointed, and each reason a training step runs eagerly is logged once."
+    )
     return step
