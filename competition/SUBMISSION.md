@@ -54,6 +54,7 @@ HALO_GRADIENT_CHECKPOINTING_PLAN=auto HALO_GRADIENT_CHECKPOINTING_PLAN_BUDGET=0.
 - Liger Kernel (https://github.com/linkedin/Liger-Kernel): its fused linear cross-entropy computes the head and the loss. Halo 1.3.0 already integrates it. This entry adds Inkling-2-Mini's softcap and vocabulary cut, the chunk size and the choice of labelled rows around it.
 - FlashAttention (https://arxiv.org/abs/2205.14135): the relative-attention kernel follows its scheme of attention in tiles with an online softmax and a saved logsumexp. No code is reused. The kernel, its relative-position bias, the sinks and the backward are written for this entry.
 - CUDA Graphs through PyTorch's torch.cuda.graph (https://docs.pytorch.org/docs/stable/notes/cuda.html): the training step graph records the backbone forward and backward with it and replays them. Capturing a backward pass, keeping the loss eager between the two graphs and the bit-for-bit replay are written for this entry.
+- An earlier opt-inkling entry (https://huggingface.co/spaces/abhinandanbuilds/halo-opt-inkling-writeup): the idea of replaying training steps from CUDA graphs. No code is reused.
 
 ## Limits
 
