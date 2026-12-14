@@ -218,6 +218,8 @@ class TrainingStepGraph:
         self.calls += 1
         if self.captured is None:
             shape = _shape_of(kwargs)
+            if self._shape is not None and shape != self._shape:
+                self._eager("its shape differs from the step before it")
             self._streak = self._streak + 1 if shape == self._shape else 1
             self._shape = shape
             if self._streak <= WARMUP_CALLS:
@@ -307,6 +309,11 @@ class TrainingStepGraph:
             ]
             if hooked:
                 return f"{type(module).__name__} in the backbone carries module hooks ({', '.join(hooked)})"
+        for parameter in self.backbone.parameters():
+            if parameter.requires_grad and (
+                parameter._backward_hooks or getattr(parameter, "_post_accumulate_grad_hooks", None)
+            ):
+                return "a trained parameter of the backbone carries a tensor hook, which a replayed backward skips"
         return None
 
     def _capture(self, kwargs: dict[str, Any]) -> _Captured | str:
@@ -324,6 +331,8 @@ class TrainingStepGraph:
         parameters = [module._parameters[name] for module, name in slots]
         if not parameters:
             return "the backbone has no trained parameter"
+        if len({id(parameter) for parameter in parameters}) != len(parameters):
+            return "a trained parameter of the backbone is held by two modules"
         frozen = [parameter for parameter in self.backbone.parameters() if not parameter.requires_grad]
         # Once eagerly on the captured tensors: caches keyed on them fill here, where a device read is allowed, and
         # the eager backward names the parameters a gradient reaches.
@@ -451,6 +460,6 @@ def install_training_step_graph(
     step.install()
     logger.info(
         f"Training step graph: on for {type(backbone).__name__}. A step is captured once {WARMUP_CALLS + 1} in a row "
-        "have one shape and no layer is checkpointed, and each reason a training step runs eagerly is logged once."
+        "have one shape and no layer is checkpointed. Every other reason a step runs eagerly is logged once."
     )
     return step

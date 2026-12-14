@@ -3,7 +3,7 @@
 and the same batches, steps replayed from the two graphs give the eager steps' losses and gradients bit for bit, the
 weights after them included; a batch of another length and a batch with other positions run eagerly and match too.
 One step holds one replay, gradients sum until cleared, a shape that stops repeating frees the capture, and a changed
-trainable set, a module hook or an active dropout in the backbone leaves the graph."""
+trainable set, a hook, a shared parameter or an active dropout in the backbone leaves the graph."""
 
 import copy
 
@@ -92,9 +92,28 @@ def check_replayed_steps_match_eager() -> None:
     _same(_train(eager, batches), _train(graphed, batches))
     assert step.refused is None, step.refused
     assert step.replays == STEPS - WARMUP_CALLS, f"{step.replays} replays of {STEPS} steps"
-    held = step.captured.inputs.values()
-    assert all(value.grad_fn is None and not value.requires_grad for value in held), "a replay chained its input"
     log(f"  {step.replays} replayed steps of {STEPS}: losses, gradients and weights bit for bit")
+
+
+def check_a_marked_input_is_copied_not_chained() -> None:
+    """Embeddings marked for gradients, as a run with trained adapters and frozen embeddings sends them."""
+    eager, graphed, step = _pair()
+    batches = _batches(eager, [TOKENS] * 5)
+    for index, ids in enumerate(batches):
+        steps = []
+        for model in (eager, graphed):
+            model.zero_grad(set_to_none=True)
+            embeds = model.get_input_embeddings()(ids).detach().requires_grad_(True)
+            loss = model(inputs_embeds=embeds, labels=ids, use_cache=False).loss
+            loss.backward()
+            steps.append((loss.item(), [p.grad.clone() for p in model.parameters() if p.grad is not None]))
+        (loss_a, grads_a), (loss_b, grads_b) = steps
+        assert loss_a == loss_b, f"step {index + 1}: loss {loss_b!r} against the eager {loss_a!r}"
+        assert all(torch.equal(a, b) for a, b in zip(grads_a, grads_b, strict=True)), f"step {index + 1}: a gradient"
+    assert step.replays == len(batches) - WARMUP_CALLS, f"{step.replays} replays of {len(batches)} steps"
+    held = step.captured.inputs["inputs_embeds"]
+    assert held.grad_fn is None and not held.requires_grad, "a replay chained its input to the captured tensor"
+    log(f"  {step.replays} replays on marked embeddings: bit for bit, the captured input left out of autograd")
 
 
 def check_other_shapes_and_positions_run_eagerly() -> None:
@@ -188,15 +207,18 @@ def check_gradients_sum_until_cleared() -> None:
     assert step.replays == before + 2, f"{step.replays - before} of two forward and backward pairs replayed"
     for a, b in zip(grads_a, grads_b, strict=True):
         assert (a is None) == (b is None) and (a is None or torch.equal(a, b)), "two replays did not sum"
-    # Gradients zeroed in place, as zero_grad(set_to_none=False) leaves them: the next replay adds to zero.
+    # Gradients zeroed in place, as zero_grad(set_to_none=False) leaves them: what is zeroed is the gradient the
+    # replay before handed out, in the graphs' memory, and the next replay adds to a copy of it.
     for model in (eager, graphed):
-        model.zero_grad(set_to_none=False)
+        model.zero_grad(set_to_none=True)
         model(input_ids=batches[5], labels=batches[5], use_cache=False).loss.backward()
+        model.zero_grad(set_to_none=False)
+        model(input_ids=batches[6], labels=batches[6], use_cache=False).loss.backward()
     for a, b in zip(eager.parameters(), graphed.parameters(), strict=True):
         assert (a.grad is None) == (b.grad is None) and (a.grad is None or torch.equal(a.grad, b.grad))
     for model in (eager, graphed):
         model.zero_grad(set_to_none=True)
-    _same(_train(eager, batches[6:]), _train(graphed, batches[6:]))
+    _same(_train(eager, batches[7:]), _train(graphed, batches[7:]))
     log("  two replayed backwards before a clear, and gradients zeroed in place: the eager sums bit for bit")
 
 
@@ -212,6 +234,12 @@ def check_a_shape_that_stops_repeating_frees_the_capture() -> None:
         f"{step.replays - before} replays at the new shape"
     )
     assert "its inputs differ from the captured step's" in step.eager_reasons, step.eager_reasons
+    # Shapes that never repeat: nothing is captured, and the log says why.
+    eager, graphed, step = _pair()
+    mixed = _batches(eager, [TOKENS, TOKENS // 2] * 2)
+    _same(_train(eager, mixed), _train(graphed, mixed))
+    assert step.captured is None and step.replays == 0, f"{step.replays} replays of steps whose shape never repeats"
+    assert "its shape differs from the step before it" in step.eager_reasons, step.eager_reasons
     # An active dropout inside the backbone draws its mask on the host: such a backbone is never captured.
     eager, graphed, step = _pair()
     next(iter(plan_layers(graphed))).spare_dropout = torch.nn.Dropout(0.1)
@@ -261,13 +289,38 @@ def check_changed_parameters_and_hooks_leave_the_graph() -> None:
     handle.remove()
     assert step.captured is None and step.refused and "hooks" in step.refused, step.refused
     assert len(seen) >= 4, "the hook did not run at every step"
-    log("  a frozen or newly trained parameter: captured afresh; a module hook, early or late: eager, as refused")
+    # A tensor hook on a trained parameter runs where autograd accumulates, which a replay does not go through.
+    for late in (False, True):
+        eager, graphed, step = _pair()
+        if late:
+            _same(_train(eager, batches[:3]), _train(graphed, batches[:3]))
+        for model in (eager, graphed):
+            next(p for name, p in model.model.named_parameters() if "self_attn" in name).register_hook(lambda g: g * 2)
+        _same(_train(eager, batches[3:6]), _train(graphed, batches[3:6]))
+        assert step.captured is None and step.refused and "tensor hook" in step.refused, (late, step.refused)
+    # One trained parameter held by two modules would be handed its gradient once for each.
+    eager, graphed, step = _pair()
+    for model in (eager, graphed):
+        slots = [
+            (module, name)
+            for module in model.model.modules()
+            for name, parameter in module._parameters.items()
+            if parameter is not None and parameter.requires_grad
+        ]
+        shared = slots[0][0]._parameters[slots[0][1]]
+        module, name = next(slot for slot in slots[1:] if slot[0]._parameters[slot[1]].shape == shared.shape)
+        module._parameters[name] = shared
+    _same(_train(eager, batches[:3]), _train(graphed, batches[:3]))
+    assert step.captured is None and step.refused and "two modules" in step.refused, step.refused
+    log("  a frozen parameter: captured afresh; a newly trained one: the capture dropped")
+    log("  a module hook, early or late, a tensor hook, early or late, and a shared parameter: eager, as refused")
 
 
 @gpu_test_main(exact_world_size=1, prefix="inkling2_training_step_graph", partial_state=False)
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
     record_check(checks, "replayed_steps_match_eager", check_replayed_steps_match_eager)
+    record_check(checks, "a_marked_input_is_copied_not_chained", check_a_marked_input_is_copied_not_chained)
     record_check(checks, "other_shapes_and_positions_run_eagerly", check_other_shapes_and_positions_run_eagerly)
     record_check(
         checks, "inference_and_checkpointed_calls_stay_eager", check_inference_and_checkpointed_calls_stay_eager

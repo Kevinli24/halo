@@ -79,7 +79,7 @@ def _getitem(self: JITFunction, grid):
 
 
 def patch_triton_launch() -> None:
-    """Idempotent: ``kernel[grid]`` of every Triton kernel in this process launches through :func:`_launch`. On
+    """Idempotent: ``kernel[grid]`` of every Triton ``JITFunction`` in this process launches through :func:`_launch`. On
     another Triton series the launch stays Triton's own, with a warning."""
     if not triton.__version__.startswith(TRITON_SERIES):
         logger.warning(

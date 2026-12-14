@@ -88,15 +88,16 @@ def test_each_reason_a_training_step_runs_eagerly_is_logged_once(caplog):
     step = TrainingStepGraph(backbone, lambda: False)
     step.install()
     caplog.set_level("INFO", logger="halo.models.training_step_graph")
+    with torch.no_grad():
+        backbone(input_ids=torch.ones(1, 2))  # inference: not a training step, so no reason
+    assert step.eager_reasons == set()
     for _ in range(3):
         backbone(input_ids=torch.ones(1, 2))  # a CPU input
         backbone(torch.ones(1, 2))  # a positional input
-    with torch.no_grad():
-        backbone(input_ids=torch.ones(1, 2))  # inference: not a training step, so no reason
     assert step.eager_reasons == {"the call does not pass one CUDA input by name"}
     assert step.calls == 0 and step.captured is None
     said = [record.getMessage() for record in caplog.records if "runs eagerly" in record.getMessage()]
-    assert len(said) <= 1, said
+    assert len(said) == 1, said
 
 
 def test_two_calls_share_a_shape_by_names_shapes_and_dtypes():
